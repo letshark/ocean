@@ -1,0 +1,6 @@
+.git/
+.design/
+target/
+vendor/
+# Documentation is not needed to build.
+/*.md

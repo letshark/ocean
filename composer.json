@@ -1,0 +1,23 @@
+{
+    "name": "letshark/ocean",
+    "description": "PHP framework driven by a Rust runtime, with strict build-time checks.",
+    "type": "library",
+    "license": "MIT",
+    "homepage": "https://github.com/Letshark/ocean",
+    "require": {
+        "php": "^8.5.12"
+    },
+    "autoload": {
+        "psr-4": {
+            "Ocean\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Ocean\Tests\\": "tests/php/"
+        }
+    },
+    "config": {
+        "sort-packages": true
+    }
+}

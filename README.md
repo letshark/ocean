@@ -22,8 +22,9 @@ Status: pre-release. Nothing here is usable yet.
 - PHP 8.5.12 or newer, NTS
 - Rust 1.99.1 (pinned in `rust-toolchain.toml`)
 - Docker, for the CI build. The build needs network access: it fetches
-  the base images, clippy and rustfmt, the crates and the Composer
-  packages.
+  the base images (Docker Hub), clippy and rustfmt (static.rust-lang.org),
+  the crates (crates.io) and the PHPUnit PHAR (phar.phpunit.de). It
+  downloads nothing from GitHub.
 
 ## Build and test
 
@@ -39,7 +40,24 @@ error), the Rust tests, `composer validate --strict`, `php -l` on the PHP
 sources and PHPUnit (warnings, notices, deprecations and risky tests
 fail). Any failure fails the build.
 
-PHPUnit is a development dependency only; workers never load it.
+PHPUnit runs as the official PHAR, pinned by checksum in
+`docker/ci.Dockerfile`. It is not a Composer dependency, and workers never
+load it.
+
+## Platforms
+
+| Component | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| `ocean-runtime` | yes | yes | under WSL 2 or Docker |
+| `sea` and the other crates | yes | yes | yes |
+| PHP package | yes | yes | yes |
+
+The runtime uses Unix socket pairs, fork and signals, so it does not build
+natively on Windows.
+
+Pull requests to a version branch run `.github/workflows/ci.yml`: Linux
+through `docker/ci.Dockerfile`, macOS and Windows natively (Windows without
+`ocean-runtime`).
 
 ## Branches
 

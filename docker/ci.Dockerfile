@@ -18,23 +18,27 @@ FROM ${COMPOSER_IMAGE} AS composer
 # PHP is in the image because the runtime's integration tests spawn real
 # PHP workers.
 FROM ${PHP_IMAGE} AS ci
+# COMPOSER_ROOT_VERSION: .git is not in the build context, so Composer
+# cannot read the version from the branch.
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:$PATH \
     RUSTFLAGS="-D warnings" \
     COMPOSER_ALLOW_SUPERUSER=1 \
-    COMPOSER_CACHE_DIR=/var/cache/composer
+    COMPOSER_ROOT_VERSION=1.x-dev
 # pipefail, so an error early in a pipe fails the step instead of being
 # hidden behind the last command's exit status.
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-# unzip: Composer extracts package archives with it (the image has no zip
-# extension and no git).
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends unzip \
-    && rm -rf /var/lib/apt/lists/*
 COPY --from=rust /usr/local/rustup /usr/local/rustup
 COPY --from=rust /usr/local/cargo /usr/local/cargo
 COPY --from=composer /usr/bin/composer /usr/local/bin/composer
+# PHPUnit as the official PHAR from phar.phpunit.de, pinned by checksum.
+# It is a single file with its dependencies inside, so the build does not
+# download 26 packages from GitHub, which some hosts block. Development
+# only: nothing in src/ uses it, and workers never load it.
+ADD --checksum=sha256:da5986f40f1408a175421587fdbf9339713b29cf7c9abeef395ee0f78ebc1a49 \
+    --chmod=755 \
+    https://phar.phpunit.de/phpunit-13.4.7.phar /usr/local/bin/phpunit
 WORKDIR /src
 COPY rust-toolchain.toml ./
 RUN rustup toolchain install
@@ -54,8 +58,9 @@ RUN dirs=(); for d in src tests; do [[ -d $d ]] && dirs+=("$d"); done; \
         find "${dirs[@]}" -name '*.php' -print0 \
         | xargs -0 -r -n 1 php -l -d display_errors=stderr >/dev/null; \
     fi
-# A library commits no composer.lock, so CI resolves the newest allowed
-# versions, as an application installing the package would.
-RUN --mount=type=cache,target=/var/cache/composer \
-    composer install --no-interaction --no-progress --prefer-dist
-RUN vendor/bin/phpunit
+# The class map for src/ and tests/php/; no package is downloaded.
+# --dev: without an earlier `composer install`, dump-autoload would leave
+# out autoload-dev (tests/php/). --strict-psr fails on a class outside its
+# PSR-4 path (it needs the optimized class map).
+RUN composer dump-autoload --dev --optimize --strict-psr
+RUN phpunit

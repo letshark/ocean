@@ -7,9 +7,6 @@
     "require": {
         "php": "^8.5.12"
     },
-    "require-dev": {
-        "phpunit/phpunit": "^13.4"
-    },
     "autoload": {
         "psr-4": {
             "Ocean\\": "src/"

@@ -87,7 +87,7 @@ jobs:
         run: |
           cargo fmt --all --check
           cargo clippy --locked ${{ matrix.cargo_scope }} --all-targets
-          cargo test --locked ${{ matrix.cargo_scope }}
+          cargo test --locked ${{ matrix.cargo_scope }} --no-fail-fast
 
       - name: PHPUnit PHAR, checked against its pinned checksum
         run: |

@@ -82,5 +82,5 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,id=ocean-ci-target-${PHP_IMAGE} \
     cargo fmt --all --check \
     && cargo clippy --locked --workspace --all-targets \
-    && cargo test --locked --workspace
+    && cargo test --locked --workspace --no-fail-fast
 RUN phpunit

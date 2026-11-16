@@ -3,12 +3,24 @@
 //! frames, and Rust decodes those. Needs `php` on the PATH and the Composer
 //! autoloader (`composer dump-autoload --dev`) at the repository root.
 
+use std::future::Future;
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 
 use bytes::Bytes;
 use ocean_runtime::ipc::frame::{self, Request, Response, WorkerMessage};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+/// Longest wait for one step of the exchange. A worker that stops answering
+/// fails the test instead of hanging it.
+const STEP_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn within<T>(what: &str, step: impl Future<Output = T>) -> T {
+    tokio::time::timeout(STEP_TIMEOUT, step)
+        .await
+        .unwrap_or_else(|_| panic!("{what} took longer than {STEP_TIMEOUT:?}"))
+}
 
 struct EchoWorker {
     child: Child,
@@ -40,7 +52,7 @@ impl EchoWorker {
     }
 
     async fn receive(&mut self) -> WorkerMessage {
-        let payload = frame::read_frame(&mut self.stdout)
+        let payload = within("reading a frame", frame::read_frame(&mut self.stdout))
             .await
             .expect("the worker's stdout is readable")
             .expect("a frame, not the end of the stream");
@@ -49,7 +61,7 @@ impl EchoWorker {
 
     async fn send(&mut self, frame_bytes: &[u8]) {
         let stdin = self.stdin.as_mut().expect("the input is still open");
-        frame::write_frame(stdin, frame_bytes)
+        within("writing a frame", frame::write_frame(stdin, frame_bytes))
             .await
             .expect("the worker's stdin is writable");
     }
@@ -62,11 +74,15 @@ impl EchoWorker {
     /// Waits for the worker to close its stdout and exit with 0.
     async fn assert_exits_cleanly(mut self) {
         assert_eq!(
-            frame::read_frame(&mut self.stdout).await.expect("readable"),
+            within("the end of stdout", frame::read_frame(&mut self.stdout))
+                .await
+                .expect("readable"),
             None,
             "nothing after the last response"
         );
-        let status = self.child.wait().await.expect("the worker exits");
+        let status = within("the worker's exit", self.child.wait())
+            .await
+            .expect("the worker exits");
         assert!(status.success(), "{status}");
     }
 }

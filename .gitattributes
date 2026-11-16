@@ -3,6 +3,7 @@
 * text=auto eol=lf
 
 # Composer installs the PHP package only.
+/.github            export-ignore
 /crates             export-ignore
 /docker             export-ignore
 /tests              export-ignore

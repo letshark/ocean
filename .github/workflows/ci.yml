@@ -1,0 +1,97 @@
+# Runs on pull requests to a version branch (1.x, 2.x, ...; ADR-0013).
+# Each step is verified on a cloud host before it is committed; this
+# workflow is the gate before a merge, on the three platforms (ADR-0017).
+name: CI
+
+on:
+  pull_request:
+    branches: ["[0-9]+.x"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  PHP_VERSION: "8.5"
+  PHP_MINIMUM: "8.5.12"
+  COMPOSER_VERSION: "2.11.1"
+  PHPUNIT_VERSION: "13.4.7"
+  PHPUNIT_SHA256: "da5986f40f1408a175421587fdbf9339713b29cf7c9abeef395ee0f78ebc1a49"
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  linux:
+    name: Linux (docker/ci.Dockerfile)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Build and test
+        run: docker build -f docker/ci.Dockerfile .
+
+  native:
+    name: ${{ matrix.name }} (native)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-15
+            cargo_scope: "--workspace"
+          # The runtime needs Unix socket pairs, fork and signals
+          # (ADR-0015); on Windows it runs under WSL or Docker (ADR-0017).
+          - name: Windows
+            os: windows-2025
+            cargo_scope: "--workspace --exclude ocean-runtime"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      # shivammathur/setup-php 2.40.0
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
+        with:
+          php-version: ${{ env.PHP_VERSION }}
+          tools: composer:${{ env.COMPOSER_VERSION }}
+          coverage: none
+
+      - name: PHP is at least ${{ env.PHP_MINIMUM }}, NTS
+        run: |
+          php -v
+          php -r 'exit(version_compare(PHP_VERSION, getenv("PHP_MINIMUM"), ">=") && !PHP_ZTS ? 0 : 1);'
+
+      - name: Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install && rustc --version
+
+      - name: cargo fmt, clippy, test
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked ${{ matrix.cargo_scope }} --all-targets
+          cargo test --locked ${{ matrix.cargo_scope }}
+
+      - name: composer validate
+        run: composer validate --strict
+
+      - name: php -l
+        run: |
+          find src tests -name '*.php' -print0 \
+            | xargs -0 -r -n 1 php -l -d display_errors=stderr >/dev/null
+
+      - name: Autoloader
+        run: composer dump-autoload --dev --optimize --strict-psr
+
+      - name: PHPUnit PHAR, checked against its pinned checksum
+        run: |
+          curl -fsSL -o phpunit.phar "https://phar.phpunit.de/phpunit-${PHPUNIT_VERSION}.phar"
+          php -r 'exit(hash_file("sha256", "phpunit.phar") === getenv("PHPUNIT_SHA256") ? 0 : 1);'
+
+      - name: PHPUnit
+        run: php phpunit.phar

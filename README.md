@@ -21,7 +21,8 @@ Status: pre-release. Nothing here is usable yet.
 
 - PHP 8.5.12 or newer, NTS
 - Rust 1.99.1 (pinned in `rust-toolchain.toml`)
-- Docker, for the CI build
+- Docker, for the CI build. The build needs network access: it fetches
+  the base images, clippy and rustfmt, and the crates.
 
 ## Build and test
 
@@ -33,8 +34,8 @@ docker build -f docker/ci.Dockerfile .
 ```
 
 The build runs `cargo fmt --check`, `cargo clippy` (every warning is an
-error), the Rust tests and `php -l` on the PHP sources. Any failure fails
-the build.
+error), the Rust tests, a JSON check of `composer.json` and `php -l` on
+the PHP sources. Any failure fails the build.
 
 ## Branches
 

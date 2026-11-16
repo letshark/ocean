@@ -14,7 +14,7 @@
     },
     "autoload-dev": {
         "psr-4": {
-            "Ocean\Tests\\": "tests/php/"
+            "Ocean\\Tests\\": "tests/php/"
         }
     },
     "config": {

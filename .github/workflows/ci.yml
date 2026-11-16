@@ -68,15 +68,6 @@ jobs:
           php -v
           php -r 'exit(version_compare(PHP_VERSION, getenv("PHP_MINIMUM"), ">=") && !PHP_ZTS ? 0 : 1);'
 
-      - name: Rust toolchain from rust-toolchain.toml
-        run: rustup toolchain install && rustc --version
-
-      - name: cargo fmt, clippy, test
-        run: |
-          cargo fmt --all --check
-          cargo clippy --locked ${{ matrix.cargo_scope }} --all-targets
-          cargo test --locked ${{ matrix.cargo_scope }}
-
       - name: composer validate
         run: composer validate --strict
 
@@ -85,8 +76,18 @@ jobs:
           find src tests -name '*.php' -print0 \
             | xargs -0 -r -n 1 php -l -d display_errors=stderr >/dev/null
 
+      # Before the Rust tests, whose PHP workers load the framework through it.
       - name: Autoloader
         run: composer dump-autoload --dev --optimize --strict-psr
+
+      - name: Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install && rustc --version
+
+      - name: cargo fmt, clippy, test
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked ${{ matrix.cargo_scope }} --all-targets
+          cargo test --locked ${{ matrix.cargo_scope }}
 
       - name: PHPUnit PHAR, checked against its pinned checksum
         run: |

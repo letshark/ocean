@@ -62,6 +62,19 @@ WORKDIR /src
 COPY rust-toolchain.toml ./
 RUN rustup toolchain install
 COPY . .
+RUN composer validate --strict
+# Every PHP file under the directories that exist.
+RUN dirs=(); for d in src tests; do [[ -d $d ]] && dirs+=("$d"); done; \
+    if (( ${#dirs[@]} )); then \
+        find "${dirs[@]}" -name '*.php' -print0 \
+        | xargs -0 -r -n 1 php -l -d display_errors=stderr >/dev/null; \
+    fi
+# The class map for src/ and tests/php/; no package is downloaded. Before
+# the Rust tests, whose PHP workers load the framework through it.
+# --dev: without an earlier `composer install`, dump-autoload would leave
+# out autoload-dev (tests/php/). --strict-psr fails on a class outside its
+# PSR-4 path (it needs the optimized class map).
+RUN composer dump-autoload --dev --optimize --strict-psr
 # The target cache is keyed per PHP image: crates built against one PHP's
 # headers must not be reused with another's.
 ARG PHP_IMAGE
@@ -70,16 +83,4 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo fmt --all --check \
     && cargo clippy --locked --workspace --all-targets \
     && cargo test --locked --workspace
-RUN composer validate --strict
-# Every PHP file under the directories that exist.
-RUN dirs=(); for d in src tests; do [[ -d $d ]] && dirs+=("$d"); done; \
-    if (( ${#dirs[@]} )); then \
-        find "${dirs[@]}" -name '*.php' -print0 \
-        | xargs -0 -r -n 1 php -l -d display_errors=stderr >/dev/null; \
-    fi
-# The class map for src/ and tests/php/; no package is downloaded.
-# --dev: without an earlier `composer install`, dump-autoload would leave
-# out autoload-dev (tests/php/). --strict-psr fails on a class outside its
-# PSR-4 path (it needs the optimized class map).
-RUN composer dump-autoload --dev --optimize --strict-psr
 RUN phpunit

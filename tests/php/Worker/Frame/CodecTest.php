@@ -1,0 +1,194 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Ocean\Tests\Worker\Frame;
+
+use Ocean\Result;
+use Ocean\Worker\Frame\Codec;
+use Ocean\Worker\Frame\FrameError;
+use Ocean\Worker\Frame\RequestFrame;
+use Ocean\Worker\Frame\ResponseFrame;
+use Ocean\Worker\Frame\StopFrame;
+use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\TestCase;
+
+/**
+ * The byte layouts here are pinned on the Rust side too, in
+ * crates/ocean-runtime/src/ipc/frame.rs.
+ */
+#[CoversClass(Codec::class)]
+final class CodecTest extends TestCase
+{
+    /** The request payload of the Rust test request_frame_layout, without its length prefix. */
+    private const string REQUEST_PAYLOAD = "\x01"
+        . "\x00\x00\x00\x04POST"
+        . "\x00\x00\x00\x06/a?b=1"
+        . "\x00\x00\x00\x02"
+        . "\x00\x00\x00\x06accept\x00\x00\x00\x01x"
+        . "\x00\x00\x00\x06accept\x00\x00\x00\x01y"
+        . "\x00\x00\x00\x02\x00\xff";
+
+    /** The response frame the Rust test response_decodes decodes, length prefix included. */
+    private const string RESPONSE_FRAME = "\x00\x00\x00\x16"
+        . "\x02"
+        . "\x00\xc9"
+        . "\x00\x00\x00\x01"
+        . "\x00\x00\x00\x01a\x00\x00\x00\x00"
+        . "\x00\x00\x00\x02ok";
+
+    public function testDecodesARequest(): void
+    {
+        $message = self::valueOf(Codec::decodeRuntimeMessage(self::REQUEST_PAYLOAD));
+
+        self::assertEquals(
+            new RequestFrame('POST', '/a?b=1', [['accept', 'x'], ['accept', 'y']], "\x00\xff"),
+            $message,
+        );
+    }
+
+    public function testDecodesAStop(): void
+    {
+        self::assertInstanceOf(StopFrame::class, self::valueOf(Codec::decodeRuntimeMessage("\x04")));
+    }
+
+    public function testRefusesEveryTruncation(): void
+    {
+        for ($cut = 0; $cut < \strlen(self::REQUEST_PAYLOAD); $cut++) {
+            self::assertSame(
+                FrameError::Truncated,
+                self::errorOf(Codec::decodeRuntimeMessage(substr(self::REQUEST_PAYLOAD, 0, $cut))),
+                "cut at {$cut}",
+            );
+        }
+    }
+
+    /**
+     * @return iterable<string, array{int}>
+     */
+    public static function kindsAWorkerDoesNotReceive(): iterable
+    {
+        yield 'zero' => [0];
+        yield 'response' => [2];
+        yield 'ready' => [3];
+        yield 'unknown' => [5];
+        yield 'highest' => [255];
+    }
+
+    #[DataProvider('kindsAWorkerDoesNotReceive')]
+    public function testRefusesKindsAWorkerDoesNotReceive(int $kind): void
+    {
+        $payload = \chr($kind) . substr(self::REQUEST_PAYLOAD, 1);
+
+        self::assertSame(FrameError::UnexpectedKind, self::errorOf(Codec::decodeRuntimeMessage($payload)));
+    }
+
+    public function testRefusesTrailingBytes(): void
+    {
+        self::assertSame(
+            FrameError::TrailingBytes,
+            self::errorOf(Codec::decodeRuntimeMessage(self::REQUEST_PAYLOAD . "\x00")),
+        );
+        self::assertSame(FrameError::TrailingBytes, self::errorOf(Codec::decodeRuntimeMessage("\x04\x00")));
+    }
+
+    public function testABogusHeaderCountEndsAtTheFirstMissingField(): void
+    {
+        $payload = "\x01\x00\x00\x00\x03GET\x00\x00\x00\x01/\xff\xff\xff\xff";
+
+        self::assertSame(FrameError::Truncated, self::errorOf(Codec::decodeRuntimeMessage($payload)));
+    }
+
+    public function testEncodesAResponse(): void
+    {
+        $frame = self::valueOf(Codec::encodeResponse(new ResponseFrame(201, [['a', '']], 'ok')));
+
+        self::assertSame(self::RESPONSE_FRAME, $frame);
+    }
+
+    public function testEncodesRepeatedHeadersAndBinaryBodiesUnchanged(): void
+    {
+        $frame = self::valueOf(Codec::encodeResponse(
+            new ResponseFrame(200, [['set-cookie', 'a=1'], ['set-cookie', "b=\xff"]], "\x00\x01"),
+        ));
+
+        self::assertSame(
+            "\x00\x00\x00\x37\x02\x00\xc8\x00\x00\x00\x02"
+            . "\x00\x00\x00\x0aset-cookie\x00\x00\x00\x03a=1"
+            . "\x00\x00\x00\x0aset-cookie\x00\x00\x00\x03b=\xff"
+            . "\x00\x00\x00\x02\x00\x01",
+            $frame,
+        );
+    }
+
+    /**
+     * @return iterable<string, array{int, bool}>
+     */
+    public static function statuses(): iterable
+    {
+        yield 'below 100' => [99, false];
+        yield 'lowest' => [100, true];
+        yield 'highest' => [999, true];
+        yield 'four digits' => [1000, false];
+        yield 'wraps around a u16' => [65536 + 200, false];
+        yield 'negative' => [-200, false];
+    }
+
+    #[DataProvider('statuses')]
+    public function testAcceptsOnlyStatusesFrom100To999(int $status, bool $accepted): void
+    {
+        $result = Codec::encodeResponse(new ResponseFrame($status, [], ''));
+
+        self::assertSame($accepted, $result->isOk());
+        if (!$accepted) {
+            self::assertSame(FrameError::InvalidStatus, self::errorOf($result));
+        }
+    }
+
+    public function testRefusesAResponseOverTheLimit(): void
+    {
+        $body = str_repeat('x', Codec::MAX_PAYLOAD);
+
+        self::assertSame(FrameError::TooLarge, self::errorOf(Codec::encodeResponse(new ResponseFrame(200, [], $body))));
+    }
+
+    public function testTheReadyFrameCarriesTheProtocolVersion(): void
+    {
+        self::assertSame(1, Codec::PROTOCOL_VERSION);
+        self::assertSame("\x00\x00\x00\x03\x03\x00\x01", Codec::readyFrame());
+    }
+
+    public function testReadsBigEndianU32(): void
+    {
+        self::assertSame(0, Codec::u32At("\x00\x00\x00\x00", 0));
+        self::assertSame(0x01020304, Codec::u32At("\xff\x01\x02\x03\x04", 1));
+        self::assertSame(4_294_967_295, Codec::u32At("\xff\xff\xff\xff", 0));
+    }
+
+    /**
+     * @template T
+     *
+     * @param Result<T, FrameError> $result
+     *
+     * @return T
+     */
+    private static function valueOf(Result $result): mixed
+    {
+        return $result->match(
+            ok: static fn (mixed $value): mixed => $value,
+            err: static fn (FrameError $error): never => self::fail("expected a value, got {$error->name}"),
+        );
+    }
+
+    /**
+     * @param Result<mixed, FrameError> $result
+     */
+    private static function errorOf(Result $result): FrameError
+    {
+        return $result->match(
+            ok: static fn (mixed $value): never => self::fail('expected an error, got a value'),
+            err: static fn (FrameError $error): FrameError => $error,
+        );
+    }
+}

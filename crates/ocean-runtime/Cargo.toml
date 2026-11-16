@@ -8,5 +8,15 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[dependencies]
+# Frame fields share the payload's memory instead of being copied; hyper
+# uses the same type for bodies.
+bytes = "1"
+# The runtime's I/O (ADR-0001). Only the async read/write traits so far.
+tokio = { version = "1", default-features = false, features = ["io-util"] }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "process", "rt"] }
+
 [lints]
 workspace = true

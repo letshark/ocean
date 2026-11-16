@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use common::{closed_within, get, send};
-use ocean_runtime::http::{self, Drain};
+use ocean_runtime::http::{self, App, Drain};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -24,9 +24,14 @@ impl Server {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bound");
         let addr = listener.local_addr().expect("an address");
         let (stop, stopped) = oneshot::channel::<()>();
-        let task = tokio::spawn(http::serve(listener, drain_timeout, async {
-            let _ = stopped.await;
-        }));
+        let task = tokio::spawn(http::serve(
+            listener,
+            App::default(),
+            drain_timeout,
+            async {
+                let _ = stopped.await;
+            },
+        ));
         Self { addr, stop, task }
     }
 
@@ -63,7 +68,9 @@ async fn healthz_answers_on_a_kept_alive_connection() {
     assert_eq!(post.status, 405);
     assert_eq!(post.header("allow"), ["GET, HEAD"]);
 
+    // Without workers: other paths are 404, and the runtime is ready.
     assert_eq!(get(&mut stream, "/").await.status, 404);
+    assert_eq!(get(&mut stream, "/readyz").await.status, 200);
     assert_eq!(get(&mut stream, "/healthz?probe=1").await.status, 200);
 
     assert_eq!(server.stop(Duration::from_secs(2)).await, Drain::Complete);

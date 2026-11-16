@@ -2,9 +2,11 @@
 //! connections finish (ADR-0001, ADR-0015).
 
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use ocean_runtime::config::{Command, Config, USAGE};
-use ocean_runtime::http::{self, Drain};
+use ocean_runtime::config::{Command, Config, USAGE, WorkerConfig};
+use ocean_runtime::http::{self, App, Drain};
+use ocean_runtime::ipc::pool::{DEFAULT_STOP_TIMEOUT, Pool, PoolOptions, WorkerCommand};
 use tokio::net::TcpListener;
 use tokio::runtime::Builder;
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -47,6 +49,19 @@ fn serve(config: &Config) -> ExitCode {
             listen_for("SIGTERM", SignalKind::terminate()),
             listen_for("SIGINT", SignalKind::interrupt()),
         );
+
+        // The workers boot before the port opens, so the first request
+        // already finds them ready.
+        let pool = if let Some(workers) = &config.workers {
+            let Some(pool) = start_pool(workers).await else {
+                return ExitCode::FAILURE;
+            };
+            Some(pool)
+        } else {
+            eprintln!("ocean-runtime: no --worker given; only the runtime's own routes are served");
+            None
+        };
+
         let listener = match TcpListener::bind(config.listen).await {
             Ok(listener) => listener,
             Err(error) => {
@@ -67,16 +82,62 @@ fn serve(config: &Config) -> ExitCode {
             Err(error) => eprintln!("ocean-runtime: listening, address unknown: {error}"),
         }
 
-        let drain = http::serve(listener, config.drain_timeout, shutdown).await;
-        match drain {
-            Drain::Complete => eprintln!("ocean-runtime: stopped"),
-            Drain::TimedOut => eprintln!(
-                "ocean-runtime: stopped; connections still open after {:?} were dropped",
+        let drain = http::serve(
+            listener,
+            App::new(pool.clone()),
+            config.drain_timeout,
+            shutdown,
+        )
+        .await;
+        if drain == Drain::TimedOut {
+            eprintln!(
+                "ocean-runtime: connections still open after {:?} were dropped",
                 config.drain_timeout
-            ),
+            );
         }
+        // Requests are drained, so the workers are idle: stop them.
+        if let Some(pool) = pool {
+            pool.shutdown(DEFAULT_STOP_TIMEOUT).await;
+        }
+        eprintln!("ocean-runtime: stopped");
         ExitCode::SUCCESS
     })
+}
+
+/// Starts the PHP workers and waits until all are ready; `None`, after
+/// logging why, if one cannot be started.
+async fn start_pool(workers: &WorkerConfig) -> Option<Arc<Pool>> {
+    if workers.max_rss.is_some() && !cfg!(target_os = "linux") {
+        eprintln!("ocean-runtime: --max-worker-rss is checked on Linux only; it is ignored here");
+    }
+    let command = WorkerCommand {
+        program: workers.php.clone(),
+        args: vec![workers.script.clone().into_os_string()],
+    };
+    let options = PoolOptions {
+        request_timeout: workers.request_timeout,
+        max_rss: workers.max_rss,
+        ..PoolOptions::new(workers.count)
+    };
+    match Pool::start(command, options).await {
+        Ok(pool) => {
+            eprintln!(
+                "ocean-runtime: {} PHP {} ready ({})",
+                workers.count,
+                if workers.count.get() == 1 {
+                    "worker"
+                } else {
+                    "workers"
+                },
+                workers.script.display()
+            );
+            Some(pool)
+        }
+        Err(error) => {
+            eprintln!("ocean-runtime: {error}");
+            None
+        }
+    }
 }
 
 /// Installs the handler for `kind` now. `None`, after logging why, if it

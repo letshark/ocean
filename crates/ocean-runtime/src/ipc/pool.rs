@@ -82,6 +82,12 @@ pub struct PoolOptions {
     pub request_timeout: Duration,
     /// Longest a new worker may take to send its ready frame.
     pub boot_timeout: Duration,
+    /// Resident memory a worker may reach. A worker above it after a request
+    /// is stopped and replaced; the request it answered succeeds. Measured
+    /// with RSS, not PHP's `memory_get_usage()`, which misses memory that
+    /// extensions allocate outside PHP's allocator (spike S1). Linux only:
+    /// elsewhere the limit is not checked.
+    pub max_rss: Option<u64>,
 }
 
 impl PoolOptions {
@@ -91,8 +97,35 @@ impl PoolOptions {
             size,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             boot_timeout: DEFAULT_BOOT_TIMEOUT,
+            max_rss: None,
         }
     }
+}
+
+/// Default for the stop timeout of [`Pool::shutdown`] and of workers stopped
+/// for their memory: how long a worker gets to exit after the stop frame.
+pub const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The resident memory of process `pid` in bytes, from `/proc` (Linux), or
+/// `None` if it cannot be read.
+#[cfg(target_os = "linux")]
+fn rss_bytes(pid: u32) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let kib: u64 = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?
+        .trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse()
+        .ok()?;
+    kib.checked_mul(1024)
+}
+
+/// The memory limit is not checked outside Linux.
+#[cfg(not(target_os = "linux"))]
+fn rss_bytes(_pid: u32) -> Option<u64> {
+    None
 }
 
 /// Worker restarts since the pool started, for diagnostics and tests.
@@ -101,6 +134,8 @@ pub struct RestartStats {
     pub count: u64,
     /// From the old worker's end to the replacement's ready frame.
     pub last: Option<Duration>,
+    /// Workers stopped because they were above [`PoolOptions::max_rss`].
+    pub memory_retirements: u64,
 }
 
 /// Why a new worker did not join the pool.
@@ -477,11 +512,35 @@ impl Pool {
     fn put_idle(&self, worker: Worker) {
         if self.available.is_closed() {
             // Shutting down: stop the worker instead of parking it.
-            tokio::spawn(worker.stop(self.options.request_timeout));
+            tokio::spawn(worker.stop(DEFAULT_STOP_TIMEOUT));
             return;
         }
         self.lock_idle().push(worker);
         self.available.add_permits(1);
+    }
+
+    /// Returns a worker that just answered to the idle list, unless it is
+    /// above the memory limit: then it is stopped, and its watcher starts a
+    /// replacement.
+    fn return_or_retire(&self, worker: Worker) {
+        if let Some(limit) = self.options.max_rss
+            && let Some(rss) = rss_bytes(worker.pid)
+            && rss > limit
+        {
+            eprintln!(
+                "ocean-runtime: worker {} uses {} MiB, above the {} MiB limit; replacing it",
+                worker.pid,
+                rss / (1024 * 1024),
+                limit / (1024 * 1024)
+            );
+            {
+                let mut stats = self.restarts.lock().unwrap_or_else(PoisonError::into_inner);
+                stats.memory_retirements += 1;
+            }
+            tokio::spawn(worker.stop(DEFAULT_STOP_TIMEOUT));
+            return;
+        }
+        self.put_idle(worker);
     }
 
     /// Removes a dead worker from the idle list, so its socket is closed now
@@ -556,7 +615,7 @@ async fn exchange(pool: Arc<Pool>, mut worker: Worker, frame_bytes: Bytes) -> At
     }
     match tokio::time::timeout(pool.options.request_timeout, worker.receive()).await {
         Ok(Ok(response)) => {
-            pool.put_idle(worker);
+            pool.return_or_retire(worker);
             Attempt::Done(Ok(response))
         }
         Ok(Err(error)) if left_request_unread(&error) => Attempt::NotDelivered(io::Error::new(

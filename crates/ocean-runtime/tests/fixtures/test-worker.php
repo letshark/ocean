@@ -10,7 +10,9 @@ declare(strict_types=1);
 //   never-ready   never sends its ready frame
 //   exit-at-boot  exits with 3 before its ready frame
 // Routes: /hello, /echo (method header, body unchanged), /pid, /crash (the
-// worker kills itself after reading the request), /sleep?ms=N.
+// worker kills itself after reading the request), /sleep?ms=N, /grow?mb=N
+// (keeps N MiB allocated, to cross a memory limit), /raw?status=N (answers
+// with that status and a header PHP must not set: transfer-encoding).
 
 require \dirname(__DIR__, 4) . '/vendor/autoload.php';
 
@@ -72,6 +74,12 @@ function respond(RequestFrame $request): ResponseFrame
         '/pid' => new ResponseFrame(200, [], (string) getmypid()),
         '/crash' => crash(),
         '/sleep' => sleepFor(max(0, (int) ($query['ms'] ?? 0))),
+        '/grow' => grow(max(0, (int) ($query['mb'] ?? 0))),
+        '/raw' => new ResponseFrame(
+            (int) ($query['status'] ?? 200),
+            [['transfer-encoding', 'chunked'], ['x-raw', 'yes']],
+            'raw',
+        ),
         default => new ResponseFrame(404, [], 'Not Found'),
     };
 }
@@ -81,6 +89,15 @@ function crash(): never
 {
     posix_kill(getmypid(), 9);
     exit(1);
+}
+
+/** Keeps $megabytes MiB allocated for the rest of the worker's life. */
+function grow(int $megabytes): ResponseFrame
+{
+    static $ballast = [];
+    $ballast[] = str_repeat("\x01", $megabytes * 1024 * 1024);
+
+    return new ResponseFrame(200, [], (string) (memory_get_usage(true) >> 20));
 }
 
 function sleepFor(int $milliseconds): ResponseFrame

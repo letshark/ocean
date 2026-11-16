@@ -333,6 +333,38 @@ async fn shutdown_kills_a_worker_that_ignores_the_stop_frame() {
     assert!(!alive(pid), "worker {pid} still running");
 }
 
+/// A worker above the memory limit answers its request, then is stopped and
+/// replaced; one below it keeps serving. Linux only: RSS comes from /proc.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_above_the_memory_limit_is_replaced_after_its_request() {
+    let mut options = options(1);
+    options.max_rss = Some(64 * 1024 * 1024);
+    let pool = start("normal", options).await;
+    let first = pool.idle_pids()[0];
+
+    // A little memory stays below the limit: the same worker answers.
+    body_of(&pool, "/grow?mb=1").await;
+    assert_eq!(body_of(&pool, "/pid").await, first.to_string());
+    assert_eq!(pool.restart_stats().memory_retirements, 0);
+
+    // 80 MiB more crosses it: the request still succeeds.
+    body_of(&pool, "/grow?mb=80").await;
+    assert!(
+        eventually(|| pool.restart_stats().count == 1).await,
+        "no replacement: {:?}",
+        pool.restart_stats()
+    );
+    assert_eq!(pool.restart_stats().memory_retirements, 1);
+    assert!(
+        eventually(|| !alive(first)).await,
+        "worker {first} still alive"
+    );
+    assert_ne!(body_of(&pool, "/pid").await, first.to_string());
+
+    within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn every_pid_answers_from_a_live_worker() {
     let pool = start("normal", options(3)).await;

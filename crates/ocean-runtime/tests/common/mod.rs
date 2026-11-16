@@ -3,10 +3,102 @@
 
 #![allow(dead_code, reason = "each test crate uses a subset of the helpers")]
 
+use std::net::SocketAddr;
+use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio::process::{Child, ChildStderr, Command};
+
+pub const BIN: &str = env!("CARGO_BIN_EXE_ocean-runtime");
+
+/// The runtime binary on an ephemeral port.
+pub struct Runtime {
+    pub child: Child,
+    /// The rest of its log, after the "listening on" line.
+    pub stderr: BufReader<ChildStderr>,
+    pub addr: SocketAddr,
+    /// The log lines before the "listening on" line.
+    pub startup_log: Vec<String>,
+}
+
+impl Runtime {
+    /// Starts the binary on `127.0.0.1:0` with `args` and waits for its
+    /// "listening on" line, which names the address.
+    pub async fn start(args: &[&str]) -> Self {
+        let mut child = Command::new(BIN)
+            .arg("--listen=127.0.0.1:0")
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("the binary starts");
+        let mut stderr = BufReader::new(child.stderr.take().expect("stderr is piped"));
+
+        let mut startup_log = Vec::new();
+        let addr = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let mut line = String::new();
+                let read = stderr
+                    .read_line(&mut line)
+                    .await
+                    .expect("stderr is readable");
+                assert_ne!(
+                    read, 0,
+                    "the runtime exited during startup: {startup_log:?}"
+                );
+                if let Some(addr) = line
+                    .strip_prefix("ocean-runtime: listening on ")
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|addr| addr.parse().ok())
+                {
+                    break addr;
+                }
+                startup_log.push(line);
+            }
+        })
+        .await
+        .expect("the listening line within 15 s");
+        Self {
+            child,
+            stderr,
+            addr,
+            startup_log,
+        }
+    }
+
+    /// Sends a signal with the shell's `kill` builtin, so the tests need
+    /// neither libc bindings nor a `kill` binary in the image.
+    pub fn signal(&self, name: &str) {
+        let pid = self.child.id().expect("the runtime is running");
+        let status = std::process::Command::new("bash")
+            .args(["-c", &format!("kill -{name} {pid}")])
+            .status()
+            .expect("bash runs");
+        assert!(status.success(), "kill -{name} {pid}");
+    }
+
+    /// Waits for the exit and returns whether it was 0, with the rest of
+    /// the log.
+    pub async fn wait(mut self) -> (bool, String) {
+        let status = tokio::time::timeout(Duration::from_secs(10), self.child.wait())
+            .await
+            .expect("the runtime exits within 10 s")
+            .expect("the exit status");
+        let mut rest = String::new();
+        self.stderr
+            .read_to_string(&mut rest)
+            .await
+            .expect("stderr is readable");
+        (status.success(), rest)
+    }
+
+    pub async fn connect(&self) -> TcpStream {
+        TcpStream::connect(self.addr).await.expect("connected")
+    }
+}
 
 pub struct Reply {
     pub status: u16,
@@ -39,6 +131,29 @@ pub async fn send(stream: &mut TcpStream, method: &str, target: &str) -> Reply {
 
 pub async fn get(stream: &mut TcpStream, target: &str) -> Reply {
     send(stream, "GET", target).await
+}
+
+/// Sends a request with `body` and reads the response.
+pub async fn send_body(stream: &mut TcpStream, method: &str, target: &str, body: &[u8]) -> Reply {
+    let head = format!(
+        "{method} {target} HTTP/1.1\r\nhost: test\r\ncontent-length: {}\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .await
+        .expect("head written");
+    stream.write_all(body).await.expect("body written");
+    read_reply(stream, method != "HEAD").await
+}
+
+/// Whether a process with this id still exists (the shell's `kill -0`).
+pub fn alive(pid: u32) -> bool {
+    std::process::Command::new("bash")
+        .args(["-c", &format!("kill -0 {pid} 2>/dev/null")])
+        .status()
+        .expect("bash runs")
+        .success()
 }
 
 /// Longest wait for any single read: a server that stops answering fails

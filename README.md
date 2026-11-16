@@ -42,7 +42,13 @@ fail). Any failure fails the build.
 
 PHPUnit runs as the official PHAR, pinned by checksum in
 `docker/ci.Dockerfile`. It is not a Composer dependency, and workers never
-load it.
+load it. On a host that cannot reach phar.phpunit.de, put
+`phpunit-13.4.7.phar` in a directory and pass it in; its checksum is still
+verified:
+
+```sh
+docker build --build-context phpunit=DIR -f docker/ci.Dockerfile .
+```
 
 ## Platforms
 

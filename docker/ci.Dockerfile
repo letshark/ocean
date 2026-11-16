@@ -4,6 +4,12 @@
 # composer.json fail.
 #
 #   docker build -f docker/ci.Dockerfile .
+#
+# On a host that cannot reach phar.phpunit.de, put phpunit-13.4.7.phar in
+# a directory and pass it as the `phpunit` stage; the checksum is still
+# verified:
+#
+#   docker build --build-context phpunit=DIR -f docker/ci.Dockerfile .
 
 # Pinned by tag and by the digest of the multi-architecture index
 # (ADR-0016), so a rebuilt tag cannot change the build. Bump a digest in
@@ -11,9 +17,23 @@
 ARG PHP_IMAGE=php:8.5.12-cli-trixie@sha256:50956f094e90a716d43bea28087d447555ad80510e386ab8c9c10d8c70d781a9
 ARG RUST_IMAGE=rust:1.99.1-slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7
 ARG COMPOSER_IMAGE=composer:2.11.1@sha256:8de2184c6de224f4689e8f80ed5f5edaf0030b6b8b7839a22a2bcb6722ac87d0
+ARG PHPUNIT_VERSION=13.4.7
+ARG PHPUNIT_SHA256=da5986f40f1408a175421587fdbf9339713b29cf7c9abeef395ee0f78ebc1a49
 
 FROM ${RUST_IMAGE} AS rust
 FROM ${COMPOSER_IMAGE} AS composer
+
+# PHPUnit as the official PHAR, a single file with its dependencies
+# inside, so the build does not download 26 packages from GitHub, which
+# some hosts block. Development only: nothing in src/ uses it, and workers
+# never load it. Release signature checked on 2026-11-16: good signature
+# from Sebastian Bergmann, key D840 6D0D 8294 7747 2937 7831 4AA3 9408
+# 6372 C20A. This stage can be replaced with --build-context (see above).
+FROM scratch AS phpunit
+ARG PHPUNIT_VERSION
+ARG PHPUNIT_SHA256
+ADD --checksum=sha256:${PHPUNIT_SHA256} \
+    https://phar.phpunit.de/phpunit-${PHPUNIT_VERSION}.phar /phpunit-${PHPUNIT_VERSION}.phar
 
 # PHP is in the image because the runtime's integration tests spawn real
 # PHP workers.
@@ -32,13 +52,12 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 COPY --from=rust /usr/local/rustup /usr/local/rustup
 COPY --from=rust /usr/local/cargo /usr/local/cargo
 COPY --from=composer /usr/bin/composer /usr/local/bin/composer
-# PHPUnit as the official PHAR from phar.phpunit.de, pinned by checksum.
-# It is a single file with its dependencies inside, so the build does not
-# download 26 packages from GitHub, which some hosts block. Development
-# only: nothing in src/ uses it, and workers never load it.
-ADD --checksum=sha256:da5986f40f1408a175421587fdbf9339713b29cf7c9abeef395ee0f78ebc1a49 \
-    --chmod=755 \
-    https://phar.phpunit.de/phpunit-13.4.7.phar /usr/local/bin/phpunit
+# Checked again here, because a --build-context directory bypasses the
+# ADD --checksum of the `phpunit` stage.
+ARG PHPUNIT_VERSION
+ARG PHPUNIT_SHA256
+COPY --from=phpunit --chmod=755 /phpunit-${PHPUNIT_VERSION}.phar /usr/local/bin/phpunit
+RUN echo "${PHPUNIT_SHA256}  /usr/local/bin/phpunit" | sha256sum --check --strict
 WORKDIR /src
 COPY rust-toolchain.toml ./
 RUN rustup toolchain install

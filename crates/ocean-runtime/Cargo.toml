@@ -18,11 +18,12 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "server-graceful", "tokio"] }
 # Full<Bytes>, the body type of every response so far.
 http-body-util = "0.1"
-# The runtime's I/O (ADR-0001): sockets, signals, timers, select!.
-tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
+# The runtime's I/O (ADR-0001): sockets, signals, timers, select!, worker
+# processes and the pool's semaphore.
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 
 [dev-dependencies]
-tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "time"] }
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 
 [lints]
 workspace = true

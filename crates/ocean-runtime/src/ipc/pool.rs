@@ -1,0 +1,642 @@
+//! A fixed pool of PHP worker processes; each handles one request at a time
+//! (ADR-0015).
+//!
+//! Every worker talks to the runtime over one Unix socket pair, which is its
+//! stdin and its stdout. It joins the pool only after its ready frame, with
+//! the runtime's protocol version, so a worker that cannot boot never
+//! receives requests.
+//!
+//! Idle workers wait in a list; a semaphore holds one permit per entry, so a
+//! request waits asynchronously until one is free.
+//!
+//! Every worker has a watcher task that owns its process. When the process
+//! ends, for any reason, the watcher drops the worker from the idle list and
+//! starts exactly one replacement, unless the pool is shutting down.
+//!
+//! A request is retried on another worker only when it provably never
+//! reached PHP: the write failed, or the worker ended with part of it still
+//! unread, which the kernel reports as a connection reset on the socket
+//! (Linux). A worker that dies after reading a request fails that request,
+//! because it may already have had effects. On macOS, which reports such a
+//! socket as a plain end of stream, an unread request fails instead of being
+//! retried; macOS is a development platform only (ADR-0017).
+//!
+//! An exchange with a worker always runs to completion, even when the caller
+//! stops waiting (a client disconnects): a worker left with half a frame
+//! written or its answer unread could not be reused.
+
+use std::ffi::OsString;
+use std::future::Future;
+use std::num::NonZeroUsize;
+use std::os::fd::OwnedFd;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::task::{Context, Poll, ready};
+use std::time::{Duration, Instant};
+use std::{error, fmt, io};
+
+use bytes::Bytes;
+use tokio::io::BufReader;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::process::{Child, Command};
+use tokio::runtime::Handle;
+use tokio::sync::{Semaphore, oneshot};
+use tokio::task::JoinSet;
+
+use super::frame::{self, FrameError, Request, Response, WorkerMessage};
+
+/// Default for [`PoolOptions::request_timeout`].
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default for [`PoolOptions::boot_timeout`].
+pub const DEFAULT_BOOT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Pause between attempts to replace a worker that cannot be started, so a
+/// broken worker script does not become a crash loop.
+const RESPAWN_BACKOFF: Duration = Duration::from_millis(500);
+
+/// Attempts for a request whose worker was found dead before it read it.
+const MAX_ATTEMPTS: usize = 3;
+
+/// Read buffer for a worker's output: most responses arrive in one read.
+const READ_BUFFER: usize = 64 * 1024;
+
+type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// How to start a worker process: a program (the PHP CLI) and its
+/// arguments (the worker script first).
+#[derive(Debug, Clone)]
+pub struct WorkerCommand {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PoolOptions {
+    pub size: NonZeroUsize,
+    /// Longest a worker may take for one request before it is killed and
+    /// replaced.
+    pub request_timeout: Duration,
+    /// Longest a new worker may take to send its ready frame.
+    pub boot_timeout: Duration,
+}
+
+impl PoolOptions {
+    #[must_use]
+    pub fn new(size: NonZeroUsize) -> Self {
+        Self {
+            size,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            boot_timeout: DEFAULT_BOOT_TIMEOUT,
+        }
+    }
+}
+
+/// Worker restarts since the pool started, for diagnostics and tests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RestartStats {
+    pub count: u64,
+    /// From the old worker's end to the replacement's ready frame.
+    pub last: Option<Duration>,
+}
+
+/// Why a new worker did not join the pool.
+#[derive(Debug)]
+pub enum BootError {
+    /// The process ended before its ready frame.
+    Exited,
+    /// No ready frame within the boot timeout.
+    NotReady(Duration),
+    /// Its first frame does not decode, or announces another protocol
+    /// version.
+    Frame(FrameError),
+    /// Its first frame is a response, not the ready frame.
+    UnexpectedResponse,
+    /// Reading its first frame failed.
+    Io(io::Error),
+}
+
+impl fmt::Display for BootError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exited => f.write_str("it exited before reporting ready"),
+            Self::NotReady(after) => write!(f, "it was not ready within {after:?}"),
+            Self::Frame(error) => write!(f, "its ready frame is invalid: {error}"),
+            Self::UnexpectedResponse => f.write_str("it sent a response before reporting ready"),
+            Self::Io(error) => write!(f, "reading its ready frame failed: {error}"),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum PoolError {
+    /// A worker process could not be started.
+    Spawn(io::Error),
+    /// A worker started but did not join the pool.
+    Boot(BootError),
+    /// Reading from or writing to the worker failed.
+    Io(io::Error),
+    /// The worker closed its output instead of answering.
+    WorkerExited,
+    /// The request does not fit a frame, or the worker's answer does not
+    /// decode.
+    Frame(FrameError),
+    /// The worker sent a second ready frame instead of an answer.
+    UnexpectedReady,
+    /// The worker did not answer within the request timeout.
+    Timeout,
+    /// The pool is shutting down.
+    Closed,
+}
+
+impl fmt::Display for PoolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Spawn(error) => write!(f, "cannot start a PHP worker: {error}"),
+            Self::Boot(error) => write!(f, "PHP worker did not boot: {error}"),
+            Self::Io(error) => write!(f, "worker I/O failed: {error}"),
+            Self::WorkerExited => f.write_str("worker exited without answering"),
+            Self::Frame(error) => write!(f, "invalid frame: {error}"),
+            Self::UnexpectedReady => f.write_str("worker sent a ready frame instead of an answer"),
+            Self::Timeout => f.write_str("worker did not answer within the request timeout"),
+            Self::Closed => f.write_str("worker pool is shutting down"),
+        }
+    }
+}
+
+impl error::Error for PoolError {}
+
+struct Worker {
+    pid: u32,
+    /// Dropping it shuts the socket down for writing: the worker reads end
+    /// of stream.
+    input: OwnedWriteHalf,
+    output: BufReader<OwnedReadHalf>,
+    /// Set by the watcher once the process has ended.
+    dead: Arc<AtomicBool>,
+    /// Completes when the watcher has seen the process end.
+    exited: oneshot::Receiver<()>,
+    /// Dropping it makes the watcher kill the process.
+    kill: oneshot::Sender<()>,
+}
+
+impl Worker {
+    /// Starts a worker on a new socket pair and waits for its ready frame.
+    async fn spawn(pool: &Arc<Pool>) -> Result<Self, PoolError> {
+        // Both ends are close-on-exec, so no other worker inherits them.
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().map_err(PoolError::Spawn)?;
+        let theirs_out = theirs.try_clone().map_err(PoolError::Spawn)?;
+        let mut command = Command::new(&pool.command.program);
+        command
+            .args(&pool.command.args)
+            .stdin(OwnedFd::from(theirs))
+            .stdout(OwnedFd::from(theirs_out))
+            // The worker's stderr (logs, stray output) goes to ours.
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+        let child = command.spawn().map_err(PoolError::Spawn)?;
+        // Closes our copies of the worker's end, so the worker exiting reads
+        // as end of stream.
+        drop(command);
+        let Some(pid) = child.id() else {
+            return Err(PoolError::Boot(BootError::Exited));
+        };
+
+        ours.set_nonblocking(true).map_err(PoolError::Spawn)?;
+        let (read, input) = tokio::net::UnixStream::from_std(ours)
+            .map_err(PoolError::Spawn)?
+            .into_split();
+        let mut output = BufReader::with_capacity(READ_BUFFER, read);
+
+        let boot_timeout = pool.options.boot_timeout;
+        let ready = match tokio::time::timeout(boot_timeout, frame::read_frame(&mut output)).await {
+            Ok(Ok(Some(payload))) => match WorkerMessage::decode(payload) {
+                Ok(WorkerMessage::Ready) => Ok(()),
+                Ok(WorkerMessage::Response(_)) => Err(BootError::UnexpectedResponse),
+                Err(error) => Err(BootError::Frame(error)),
+            },
+            Ok(Ok(None)) => Err(BootError::Exited),
+            Ok(Err(error)) => Err(BootError::Io(error)),
+            Err(_) => Err(BootError::NotReady(boot_timeout)),
+        };
+        if let Err(error) = ready {
+            // kill_on_drop ends the process.
+            drop(child);
+            return Err(PoolError::Boot(error));
+        }
+
+        let dead = Arc::new(AtomicBool::new(false));
+        let (kill, killed) = oneshot::channel();
+        let (exit_sender, exited) = oneshot::channel();
+        pool.admitted.fetch_add(1, Ordering::AcqRel);
+        tokio::spawn(watch(
+            Arc::downgrade(pool),
+            child,
+            pid,
+            Arc::clone(&dead),
+            killed,
+            exit_sender,
+        ));
+        Ok(Self {
+            pid,
+            input,
+            output,
+            dead,
+            exited,
+            kill,
+        })
+    }
+
+    fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Acquire)
+    }
+
+    async fn send(&mut self, frame_bytes: &[u8]) -> io::Result<()> {
+        frame::write_frame(&mut self.input, frame_bytes).await
+    }
+
+    async fn receive(&mut self) -> Result<Response, PoolError> {
+        let payload = frame::read_frame(&mut self.output)
+            .await
+            .map_err(PoolError::Io)?
+            .ok_or(PoolError::WorkerExited)?;
+        match WorkerMessage::decode(payload).map_err(PoolError::Frame)? {
+            WorkerMessage::Response(response) => Ok(response),
+            WorkerMessage::Ready => Err(PoolError::UnexpectedReady),
+        }
+    }
+
+    /// Sends the stop frame and closes the worker's input, then waits for
+    /// the process; has it killed if it does not exit within `timeout`.
+    /// Returns once the process is gone.
+    async fn stop(self, timeout: Duration) {
+        let Self {
+            mut input,
+            mut exited,
+            kill,
+            ..
+        } = self;
+        // A worker that already died makes the write fail; it is still
+        // waited for below.
+        let _ = tokio::time::timeout(
+            timeout,
+            frame::write_frame(&mut input, &frame::stop_frame()),
+        )
+        .await;
+        drop(input);
+        if tokio::time::timeout(timeout, &mut exited).await.is_err() {
+            drop(kill);
+            let _ = exited.await;
+        }
+    }
+}
+
+/// Whether a failed read shows that the worker ended with part of the
+/// request still unread, so its handler cannot have run.
+fn left_request_unread(error: &PoolError) -> bool {
+    matches!(error, PoolError::Io(error) if error.kind() == io::ErrorKind::ConnectionReset)
+}
+
+/// Owns a worker process until it ends, then replaces it.
+async fn watch(
+    pool: Weak<Pool>,
+    mut child: Child,
+    pid: u32,
+    dead: Arc<AtomicBool>,
+    killed: oneshot::Receiver<()>,
+    exited: oneshot::Sender<()>,
+) {
+    tokio::select! {
+        status = child.wait() => {
+            dead.store(true, Ordering::Release);
+            match status {
+                Ok(status) if status.success() => {}
+                Ok(status) => eprintln!("ocean-runtime: worker {pid} ended: {status}"),
+                Err(error) => eprintln!("ocean-runtime: worker {pid}: wait failed: {error}"),
+            }
+        }
+        // The Worker was dropped (failed request, timeout, stop timeout).
+        _ = killed => {
+            dead.store(true, Ordering::Release);
+            // kill() also reaps the process.
+            let _ = child.kill().await;
+        }
+    }
+    let lost_at = Instant::now();
+
+    if let Some(pool) = pool.upgrade() {
+        pool.admitted.fetch_sub(1, Ordering::AcqRel);
+        pool.forget_idle(pid);
+        let _ = exited.send(());
+        pool.replace(pid, lost_at).await;
+    } else {
+        let _ = exited.send(());
+    }
+}
+
+pub struct Pool {
+    command: WorkerCommand,
+    options: PoolOptions,
+    idle: Mutex<Vec<Worker>>,
+    available: Semaphore,
+    /// Workers that sent their ready frame and have not ended.
+    admitted: AtomicUsize,
+    restarts: Mutex<RestartStats>,
+}
+
+impl Pool {
+    /// Starts the workers and waits until all of them are ready. Must run
+    /// inside the tokio runtime.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolError::Spawn`] or [`PoolError::Boot`] if a worker cannot be
+    /// started; the workers already started are stopped.
+    pub async fn start(
+        command: WorkerCommand,
+        options: PoolOptions,
+    ) -> Result<Arc<Self>, PoolError> {
+        let pool = Arc::new(Self {
+            command,
+            options,
+            idle: Mutex::new(Vec::with_capacity(options.size.get())),
+            available: Semaphore::new(0),
+            admitted: AtomicUsize::new(0),
+            restarts: Mutex::new(RestartStats::default()),
+        });
+
+        let mut boots = JoinSet::new();
+        for _ in 0..options.size.get() {
+            let pool = Arc::clone(&pool);
+            boots.spawn(async move { Worker::spawn(&pool).await });
+        }
+        let mut failure = None;
+        while let Some(booted) = boots.join_next().await {
+            match booted {
+                Ok(Ok(worker)) => pool.put_idle(worker),
+                Ok(Err(error)) => failure = failure.or(Some(error)),
+                Err(error) => failure = failure.or(Some(PoolError::Spawn(io::Error::other(error)))),
+            }
+        }
+        if let Some(error) = failure {
+            pool.shutdown(options.boot_timeout).await;
+            return Err(error);
+        }
+        Ok(pool)
+    }
+
+    /// Sends `request` to an idle worker and returns its response.
+    ///
+    /// Cancellation safe: if the caller is dropped mid-request (for example
+    /// the client disconnects), the exchange finishes in the background and
+    /// the worker returns to the pool.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolError::Closed`] once shutdown started, [`PoolError::Frame`] for
+    /// a request too large for a frame; any other variant means the worker
+    /// failed (it is replaced) or every attempt hit a dead one.
+    pub async fn handle(self: &Arc<Self>, request: &Request) -> Result<Response, PoolError> {
+        let frame_bytes = request.to_frame().map_err(PoolError::Frame)?;
+        let mut attempt = 1;
+        loop {
+            let worker = self.take_live().await?;
+            let exchange = exchange(Arc::clone(self), worker, frame_bytes.clone());
+            match CompleteOnDrop::new(exchange).await {
+                Attempt::Done(result) => return result,
+                // The request never reached PHP: try another worker.
+                Attempt::NotDelivered(error) => {
+                    if attempt == MAX_ATTEMPTS {
+                        return Err(PoolError::Io(error));
+                    }
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
+    /// Stops accepting requests and stops every idle worker, all at once,
+    /// each with the stop frame and `timeout` to exit before it is killed.
+    /// Requests still running finish first; their workers are stopped when
+    /// they return.
+    pub async fn shutdown(&self, timeout: Duration) {
+        self.available.close();
+        let workers = std::mem::take(&mut *self.lock_idle());
+        let mut stops = JoinSet::new();
+        for worker in workers {
+            stops.spawn(worker.stop(timeout));
+        }
+        while stops.join_next().await.is_some() {}
+    }
+
+    /// Workers that sent their ready frame and have not ended, busy or idle.
+    #[must_use]
+    pub fn admitted(&self) -> usize {
+        self.admitted.load(Ordering::Acquire)
+    }
+
+    /// Process ids of the idle, live workers, for diagnostics and tests.
+    #[must_use]
+    pub fn idle_pids(&self) -> Vec<u32> {
+        self.lock_idle()
+            .iter()
+            .filter(|worker| !worker.is_dead())
+            .map(|worker| worker.pid)
+            .collect()
+    }
+
+    #[must_use]
+    pub fn restart_stats(&self) -> RestartStats {
+        *self.restarts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes an idle worker whose process is still running.
+    async fn take_live(&self) -> Result<Worker, PoolError> {
+        loop {
+            let permit = self
+                .available
+                .acquire()
+                .await
+                .map_err(|_| PoolError::Closed)?;
+            permit.forget();
+            // The entry may have been removed by a watcher after the permit
+            // was granted; the permit is then spent and we wait again.
+            let Some(worker) = self.lock_idle().pop() else {
+                continue;
+            };
+            if !worker.is_dead() {
+                return Ok(worker);
+            }
+            // Dead: its watcher is already starting a replacement.
+        }
+    }
+
+    fn put_idle(&self, worker: Worker) {
+        if self.available.is_closed() {
+            // Shutting down: stop the worker instead of parking it.
+            tokio::spawn(worker.stop(self.options.request_timeout));
+            return;
+        }
+        self.lock_idle().push(worker);
+        self.available.add_permits(1);
+    }
+
+    /// Removes a dead worker from the idle list, so its socket is closed now
+    /// rather than whenever a request would reach it.
+    fn forget_idle(&self, pid: u32) {
+        let mut idle = self.lock_idle();
+        if let Some(position) = idle.iter().position(|worker| worker.pid == pid) {
+            idle.swap_remove(position);
+            // Keep one permit per entry. If every permit is already taken,
+            // one taker finds the list short and waits again instead.
+            if let Ok(permit) = self.available.try_acquire() {
+                permit.forget();
+            }
+        }
+    }
+
+    /// Starts a replacement for worker `pid`, retrying with a backoff until
+    /// it is ready or the pool shuts down.
+    ///
+    /// Boxed with an explicit `Send` type: `replace` starts a worker whose
+    /// watcher calls `replace` again, and the compiler cannot infer `Send`
+    /// through that recursive future type.
+    fn replace(self: Arc<Self>, pid: u32, lost_at: Instant) -> BoxFuture {
+        Box::pin(async move {
+            loop {
+                if self.available.is_closed() {
+                    return;
+                }
+                match Worker::spawn(&self).await {
+                    Ok(worker) => {
+                        let took = lost_at.elapsed();
+                        eprintln!(
+                            "ocean-runtime: worker {pid} replaced by {} in {took:?}",
+                            worker.pid
+                        );
+                        {
+                            let mut stats =
+                                self.restarts.lock().unwrap_or_else(PoisonError::into_inner);
+                            stats.count += 1;
+                            stats.last = Some(took);
+                        }
+                        self.put_idle(worker);
+                        return;
+                    }
+                    Err(error) => {
+                        eprintln!("ocean-runtime: {error}; retrying in {RESPAWN_BACKOFF:?}");
+                        tokio::time::sleep(RESPAWN_BACKOFF).await;
+                    }
+                }
+            }
+        })
+    }
+
+    fn lock_idle(&self) -> MutexGuard<'_, Vec<Worker>> {
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Outcome of one request on one worker.
+enum Attempt {
+    /// The request never reached PHP.
+    NotDelivered(io::Error),
+    Done(Result<Response, PoolError>),
+}
+
+/// Sends `frame_bytes` to `worker` and waits for its answer, then returns
+/// the worker to the pool, or drops it (it is killed and replaced) if it
+/// failed. Owns everything it uses, so it can finish in the background.
+async fn exchange(pool: Arc<Pool>, mut worker: Worker, frame_bytes: Bytes) -> Attempt {
+    if let Err(error) = worker.send(&frame_bytes).await {
+        return Attempt::NotDelivered(error);
+    }
+    match tokio::time::timeout(pool.options.request_timeout, worker.receive()).await {
+        Ok(Ok(response)) => {
+            pool.put_idle(worker);
+            Attempt::Done(Ok(response))
+        }
+        Ok(Err(error)) if left_request_unread(&error) => Attempt::NotDelivered(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            format!("worker ended before reading the request: {error}"),
+        )),
+        Ok(Err(error)) => Attempt::Done(Err(error)),
+        Err(_) => Attempt::Done(Err(PoolError::Timeout)),
+    }
+}
+
+/// Awaits `future` like a plain `.await`, but if dropped before the future
+/// finished (the caller was cancelled), spawns the rest so it completes.
+/// Unlike a spawn per request, the task is only created on cancellation.
+struct CompleteOnDrop<F: Future<Output: Send> + Send + 'static> {
+    future: Option<Pin<Box<F>>>,
+}
+
+impl<F: Future<Output: Send> + Send + 'static> CompleteOnDrop<F> {
+    fn new(future: F) -> Self {
+        Self {
+            future: Some(Box::pin(future)),
+        }
+    }
+}
+
+impl<F: Future<Output: Send> + Send + 'static> Future for CompleteOnDrop<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        let Some(future) = self.future.as_mut() else {
+            panic!("CompleteOnDrop polled after it completed");
+        };
+        let output = ready!(future.as_mut().poll(cx));
+        self.future = None;
+        Poll::Ready(output)
+    }
+}
+
+impl<F: Future<Output: Send> + Send + 'static> Drop for CompleteOnDrop<F> {
+    fn drop(&mut self) {
+        if let Some(future) = self.future.take() {
+            // Outside a runtime there is nothing to finish it on; dropping
+            // it drops the worker, whose process kill_on_drop then ends.
+            if let Ok(runtime) = Handle::try_current() {
+                runtime.spawn(future);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_reset_means_the_request_was_left_unread() {
+        assert!(left_request_unread(&PoolError::Io(io::Error::from(
+            io::ErrorKind::ConnectionReset
+        ))));
+        for error in [
+            PoolError::WorkerExited,
+            PoolError::Timeout,
+            PoolError::UnexpectedReady,
+            PoolError::Io(io::Error::from(io::ErrorKind::BrokenPipe)),
+            PoolError::Io(io::Error::from(io::ErrorKind::UnexpectedEof)),
+        ] {
+            assert!(!left_request_unread(&error), "{error}");
+        }
+    }
+
+    #[test]
+    fn errors_name_their_cause() {
+        assert_eq!(
+            PoolError::Boot(BootError::NotReady(Duration::from_millis(300))).to_string(),
+            "PHP worker did not boot: it was not ready within 300ms"
+        );
+        assert_eq!(
+            PoolError::Boot(BootError::Frame(FrameError::UnsupportedVersion(2))).to_string(),
+            "PHP worker did not boot: its ready frame is invalid: worker speaks protocol version 2, the runtime speaks 1"
+        );
+    }
+}

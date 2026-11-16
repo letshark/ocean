@@ -87,6 +87,31 @@ async fn sigint_stops_the_runtime_with_exit_code_0() {
     stops_cleanly_on("INT").await;
 }
 
+/// A signal right after the "listening" line still drains the runtime:
+/// the handlers are installed before the line is printed. When they were
+/// installed lazily, by the first poll of the shutdown future, a connection
+/// accepted first could leave a signal sent at once to the signal's default
+/// action, which killed the runtime (step 4 cloud run, 1 of 60). The window
+/// is narrow: on a fast host this test passed against the old code too, so
+/// it guards the startup path rather than reproducing the race on demand.
+#[tokio::test]
+async fn a_signal_right_after_startup_still_drains() {
+    for round in 0..20 {
+        for name in ["TERM", "INT"] {
+            let (mut child, _stderr, addr) = start().await;
+            // A waiting connection makes the accept branch win the first
+            // round of the serve loop.
+            let _connection = TcpStream::connect(addr).await.expect("connected");
+            send_signal(&child, name);
+            let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+                .await
+                .expect("the runtime exits within 5 s")
+                .expect("the exit status");
+            assert!(status.success(), "round {round}, SIG{name}: {status}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_busy_address_fails_with_exit_code_1() {
     let (_running, _stderr, addr) = start().await;

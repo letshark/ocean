@@ -64,7 +64,10 @@ impl Command {
             };
             match name {
                 "--listen" => config.listen = parse(name, value)?,
-                "--threads" => config.threads = parse(name, value)?,
+                "--threads" => {
+                    config.threads = NonZeroUsize::new(parse(name, value)?)
+                        .ok_or_else(|| format!("invalid {name} {value:?}: must be at least 1"))?;
+                }
                 "--drain-timeout" => {
                     config.drain_timeout = Duration::from_secs(parse(name, value)?);
                 }
@@ -130,7 +133,7 @@ mod tests {
     #[test]
     fn rejects_bad_input() {
         for (args, mentions) in [
-            (&["--threads=0"][..], "--threads"),
+            (&["--threads=0"][..], "--threads \"0\": must be at least 1"),
             (&["--threads=many"], "--threads"),
             (&["--listen=nope"], "--listen"),
             (&["--listen=127.0.0.1"], "--listen"),

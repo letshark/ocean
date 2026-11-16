@@ -7,7 +7,7 @@ use ocean_runtime::config::{Command, Config, USAGE};
 use ocean_runtime::http::{self, Drain};
 use tokio::net::TcpListener;
 use tokio::runtime::Builder;
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 
 /// Exit code for a bad command line, as `sea` uses.
 const EXIT_USAGE: u8 = 2;
@@ -40,6 +40,13 @@ fn serve(config: &Config) -> ExitCode {
     };
 
     runtime.block_on(async {
+        // Installed before anything else, so a SIGTERM or SIGINT that comes
+        // right after the "listening" line drains the runtime instead of
+        // killing it with the signal's default action.
+        let shutdown = shutdown_signal(
+            listen_for("SIGTERM", SignalKind::terminate()),
+            listen_for("SIGINT", SignalKind::interrupt()),
+        );
         let listener = match TcpListener::bind(config.listen).await {
             Ok(listener) => listener,
             Err(error) => {
@@ -60,7 +67,7 @@ fn serve(config: &Config) -> ExitCode {
             Err(error) => eprintln!("ocean-runtime: listening, address unknown: {error}"),
         }
 
-        let drain = http::serve(listener, config.drain_timeout, shutdown_signal()).await;
+        let drain = http::serve(listener, config.drain_timeout, shutdown).await;
         match drain {
             Drain::Complete => eprintln!("ocean-runtime: stopped"),
             Drain::TimedOut => eprintln!(
@@ -72,26 +79,33 @@ fn serve(config: &Config) -> ExitCode {
     })
 }
 
-/// Completes on SIGTERM (what `docker stop` sends) or SIGINT (Ctrl-C).
-async fn shutdown_signal() {
-    let terminate = async {
-        match signal(SignalKind::terminate()) {
-            Ok(mut terminate) => {
-                terminate.recv().await;
-            }
-            Err(error) => {
-                eprintln!("ocean-runtime: cannot listen for SIGTERM: {error}");
-                std::future::pending::<()>().await;
-            }
+/// Installs the handler for `kind` now. `None`, after logging why, if it
+/// cannot be installed.
+fn listen_for(name: &str, kind: SignalKind) -> Option<Signal> {
+    match signal(kind) {
+        Ok(stream) => Some(stream),
+        Err(error) => {
+            eprintln!("ocean-runtime: cannot listen for {name}: {error}");
+            None
         }
-    };
+    }
+}
+
+/// Completes on SIGTERM (what `docker stop` sends) or SIGINT (Ctrl-C). The
+/// handlers are installed by the caller, before this future is first
+/// polled.
+async fn shutdown_signal(terminate: Option<Signal>, interrupt: Option<Signal>) {
+    async fn received(signal: Option<Signal>) {
+        match signal {
+            Some(mut signal) => {
+                signal.recv().await;
+            }
+            None => std::future::pending().await,
+        }
+    }
     tokio::select! {
-        () = terminate => {}
-        result = tokio::signal::ctrl_c() => {
-            if let Err(error) = result {
-                eprintln!("ocean-runtime: cannot listen for SIGINT: {error}");
-            }
-        }
+        () = received(terminate) => {}
+        () = received(interrupt) => {}
     }
     eprintln!("ocean-runtime: shutting down");
 }

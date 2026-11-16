@@ -15,14 +15,21 @@ fn prints_the_version() {
 }
 
 #[test]
-fn rejects_other_arguments() {
-    for args in [&[][..], &["serve"], &["--version", "extra"]] {
+fn rejects_bad_arguments_before_serving() {
+    for args in [
+        &["serve"][..],
+        &["--version", "extra"],
+        &["--threads=0"],
+        &["--listen=nope"],
+    ] {
         let out = Command::new(BIN).args(args).output().expect("binary runs");
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         assert!(out.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.starts_with("ocean-runtime: "), "{args:?}: {stderr}");
         assert!(
-            String::from_utf8_lossy(&out.stderr).starts_with("usage: "),
-            "{args:?}"
+            stderr.contains("\nusage: ocean-runtime"),
+            "{args:?}: {stderr}"
         );
     }
 }

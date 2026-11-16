@@ -9,14 +9,20 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-# Frame fields share the payload's memory instead of being copied; hyper
-# uses the same type for bodies.
+# Frame fields and response bodies share memory instead of being copied;
+# hyper uses the same type.
 bytes = "1"
-# The runtime's I/O (ADR-0001). Only the async read/write traits so far.
-tokio = { version = "1", default-features = false, features = ["io-util"] }
+# The HTTP server (ADR-0001): HTTP/1.1 now, HTTP/2 with TLS in a later step.
+hyper = { version = "1", features = ["http1", "server"] }
+# hyper's tokio adapter and its graceful shutdown of open connections.
+hyper-util = { version = "0.1", features = ["http1", "server-graceful", "tokio"] }
+# Full<Bytes>, the body type of every response so far.
+http-body-util = "0.1"
+# The runtime's I/O (ADR-0001): sockets, signals, timers, select!.
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
 
 [dev-dependencies]
-tokio = { version = "1", default-features = false, features = ["io-util", "macros", "process", "rt"] }
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "time"] }
 
 [lints]
 workspace = true

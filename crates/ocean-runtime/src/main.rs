@@ -7,20 +7,30 @@ use std::sync::Arc;
 use ocean_runtime::config::{Command, Config, USAGE, WorkerConfig};
 use ocean_runtime::http::{self, App, Drain};
 use ocean_runtime::ipc::pool::{DEFAULT_STOP_TIMEOUT, Pool, PoolOptions, WorkerCommand};
+use ocean_runtime::log;
 use tokio::net::TcpListener;
 use tokio::runtime::Builder;
 use tokio::signal::unix::{Signal, SignalKind, signal};
+use tracing::{error, info, warn};
 
 /// Exit code for a bad command line, as `sea` uses.
 const EXIT_USAGE: u8 = 2;
 
 fn main() -> ExitCode {
+    // The version and a usage error are answers to the person typing the
+    // command, so they stay plain text.
     match Command::from_args(std::env::args().skip(1)) {
         Ok(Command::Version) => {
             println!("ocean-runtime {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Ok(Command::Serve(config)) => serve(&config),
+        Ok(Command::Serve(config)) => {
+            if let Err(message) = log::init(config.log_format) {
+                eprintln!("ocean-runtime: {message}");
+                return ExitCode::FAILURE;
+            }
+            serve(&config)
+        }
         Err(message) => {
             eprintln!("ocean-runtime: {message}\n{USAGE}");
             ExitCode::from(EXIT_USAGE)
@@ -36,14 +46,14 @@ fn serve(config: &Config) -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("ocean-runtime: cannot start the tokio runtime: {error}");
+            error!(%error, "cannot start the tokio runtime");
             return ExitCode::FAILURE;
         }
     };
 
     runtime.block_on(async {
         // Installed before anything else, so a SIGTERM or SIGINT that comes
-        // right after the "listening" line drains the runtime instead of
+        // right after the "listening" event drains the runtime instead of
         // killing it with the signal's default action.
         let shutdown = shutdown_signal(
             listen_for("SIGTERM", SignalKind::terminate()),
@@ -58,28 +68,20 @@ fn serve(config: &Config) -> ExitCode {
             };
             Some(pool)
         } else {
-            eprintln!("ocean-runtime: no --worker given; only the runtime's own routes are served");
+            warn!("no --worker given; only the runtime's own routes are served");
             None
         };
 
         let listener = match TcpListener::bind(config.listen).await {
             Ok(listener) => listener,
             Err(error) => {
-                eprintln!("ocean-runtime: cannot listen on {}: {error}", config.listen);
+                error!(address = %config.listen, %error, "cannot listen");
                 return ExitCode::FAILURE;
             }
         };
         match listener.local_addr() {
-            Ok(addr) => eprintln!(
-                "ocean-runtime: listening on {addr} with {} {}",
-                config.threads,
-                if config.threads.get() == 1 {
-                    "thread"
-                } else {
-                    "threads"
-                }
-            ),
-            Err(error) => eprintln!("ocean-runtime: listening, address unknown: {error}"),
+            Ok(address) => info!(%address, threads = config.threads.get(), "listening"),
+            Err(error) => warn!(%error, "listening, address unknown"),
         }
 
         let drain = http::serve(
@@ -90,16 +92,16 @@ fn serve(config: &Config) -> ExitCode {
         )
         .await;
         if drain == Drain::TimedOut {
-            eprintln!(
-                "ocean-runtime: connections still open after {:?} were dropped",
-                config.drain_timeout
+            warn!(
+                drain_timeout = ?config.drain_timeout,
+                "connections still open after the drain timeout were dropped"
             );
         }
         // Requests are drained, so the workers are idle: stop them.
         if let Some(pool) = pool {
             pool.shutdown(DEFAULT_STOP_TIMEOUT).await;
         }
-        eprintln!("ocean-runtime: stopped");
+        info!("stopped");
         ExitCode::SUCCESS
     })
 }
@@ -108,7 +110,7 @@ fn serve(config: &Config) -> ExitCode {
 /// logging why, if one cannot be started.
 async fn start_pool(workers: &WorkerConfig) -> Option<Arc<Pool>> {
     if workers.max_rss.is_some() && !cfg!(target_os = "linux") {
-        eprintln!("ocean-runtime: --max-worker-rss is checked on Linux only; it is ignored here");
+        warn!("--max-worker-rss is checked on Linux only; it is ignored here");
     }
     let command = WorkerCommand {
         program: workers.php.clone(),
@@ -119,22 +121,14 @@ async fn start_pool(workers: &WorkerConfig) -> Option<Arc<Pool>> {
         max_rss: workers.max_rss,
         ..PoolOptions::new(workers.count)
     };
+    let script = workers.script.display();
     match Pool::start(command, options).await {
         Ok(pool) => {
-            eprintln!(
-                "ocean-runtime: {} PHP {} ready ({})",
-                workers.count,
-                if workers.count.get() == 1 {
-                    "worker"
-                } else {
-                    "workers"
-                },
-                workers.script.display()
-            );
+            info!(workers = workers.count.get(), %script, "PHP workers ready");
             Some(pool)
         }
         Err(error) => {
-            eprintln!("ocean-runtime: {error}");
+            error!(%script, %error, "cannot start the PHP workers");
             None
         }
     }
@@ -142,11 +136,11 @@ async fn start_pool(workers: &WorkerConfig) -> Option<Arc<Pool>> {
 
 /// Installs the handler for `kind` now. `None`, after logging why, if it
 /// cannot be installed.
-fn listen_for(name: &str, kind: SignalKind) -> Option<Signal> {
+fn listen_for(name: &'static str, kind: SignalKind) -> Option<Signal> {
     match signal(kind) {
         Ok(stream) => Some(stream),
         Err(error) => {
-            eprintln!("ocean-runtime: cannot listen for {name}: {error}");
+            error!(signal = name, %error, "cannot listen for the signal");
             None
         }
     }
@@ -164,9 +158,9 @@ async fn shutdown_signal(terminate: Option<Signal>, interrupt: Option<Signal>) {
             None => std::future::pending().await,
         }
     }
-    tokio::select! {
-        () = received(terminate) => {}
-        () = received(interrupt) => {}
-    }
-    eprintln!("ocean-runtime: shutting down");
+    let name = tokio::select! {
+        () = received(terminate) => "SIGTERM",
+        () = received(interrupt) => "SIGINT",
+    };
+    info!(signal = name, "shutting down");
 }

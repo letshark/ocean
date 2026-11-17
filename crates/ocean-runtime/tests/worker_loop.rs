@@ -8,7 +8,7 @@ mod common;
 
 use std::path::Path;
 
-use common::{Runtime, alive, get};
+use common::{Runtime, alive, events, get, logged};
 
 async fn start() -> Runtime {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/app-worker.php");
@@ -47,23 +47,34 @@ async fn the_loop_serves_requests_and_survives_application_failures() {
     runtime.signal("TERM");
     let (success, log) = runtime.wait().await;
     assert!(success, "{log}");
+    let pid: u32 = pid.parse().expect("a pid");
+
+    // Everything the worker wrote to stderr is an event from PHP, with its
+    // pid. events() also fails on any line that is not JSON.
+    let from_php: Vec<String> = events(&log)
+        .into_iter()
+        .filter(|event| event["target"] == "php")
+        .map(|event| {
+            assert_eq!(event["worker"], pid, "{log}");
+            event["message"].as_str().unwrap_or_default().to_owned()
+        })
+        .collect();
     for expected in [
         "stray output from the application",
         "a warning from the application",
         "ocean-worker: uncaught RuntimeException: boom from the application in ",
         "answering GET /throw with 500",
         "ocean-worker: the response to GET /bad-status cannot be sent (InvalidStatus), answering with 500",
-        "ocean-runtime: stopped",
     ] {
         assert!(
-            log.contains(expected),
-            "missing {expected:?} in the log:\n{log}"
+            from_php.iter().any(|message| message.contains(expected)),
+            "missing {expected:?} in the worker's events:\n{log}"
         );
     }
+    assert!(logged(&log, "stopped"), "{log}");
     assert!(
-        !log.contains("replaced by"),
+        !logged(&log, "worker replaced"),
         "a worker was replaced:\n{log}"
     );
-    let pid: u32 = pid.parse().expect("a pid");
     assert!(!alive(pid), "worker {pid} survived the runtime");
 }

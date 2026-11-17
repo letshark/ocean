@@ -9,3 +9,4 @@ compile_error!("ocean-runtime runs on Unix only; on Windows, use WSL 2 or Docker
 pub mod config;
 pub mod http;
 pub mod ipc;
+pub mod log;

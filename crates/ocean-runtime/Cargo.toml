@@ -21,8 +21,16 @@ http-body-util = "0.1"
 # The runtime's I/O (ADR-0001): sockets, signals, timers, select!, worker
 # processes and the pool's semaphore.
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+# Log events (plan decision 7); without the attribute macros, which the
+# runtime does not use and which would pull in syn.
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+# Writes the events to stderr, as JSON or as text.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "std"] }
 
 [dev-dependencies]
+# Reads the runtime's JSON log lines; tracing-subscriber's json feature
+# already depends on it.
+serde_json = "1"
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 
 [lints]

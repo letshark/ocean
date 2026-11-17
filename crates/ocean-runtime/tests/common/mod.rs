@@ -1,5 +1,5 @@
-//! Shared by the integration tests: a minimal raw HTTP/1.1 client, so no
-//! client library is needed.
+//! Shared by the integration tests: the runtime binary and its JSON log, and
+//! a minimal raw HTTP/1.1 client, so no client library is needed.
 
 #![allow(dead_code, reason = "each test crate uses a subset of the helpers")]
 
@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 use std::process::Stdio;
 use std::time::Duration;
 
+use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStderr, Command};
@@ -16,16 +17,16 @@ pub const BIN: &str = env!("CARGO_BIN_EXE_ocean-runtime");
 /// The runtime binary on an ephemeral port.
 pub struct Runtime {
     pub child: Child,
-    /// The rest of its log, after the "listening on" line.
+    /// The rest of its log, after the "listening" event.
     pub stderr: BufReader<ChildStderr>,
     pub addr: SocketAddr,
-    /// The log lines before the "listening on" line.
+    /// The log lines before the "listening" event.
     pub startup_log: Vec<String>,
 }
 
 impl Runtime {
     /// Starts the binary on `127.0.0.1:0` with `args` and waits for its
-    /// "listening on" line, which names the address.
+    /// "listening" event, which names the address.
     pub async fn start(args: &[&str]) -> Self {
         let mut child = Command::new(BIN)
             .arg("--listen=127.0.0.1:0")
@@ -49,18 +50,20 @@ impl Runtime {
                     read, 0,
                     "the runtime exited during startup: {startup_log:?}"
                 );
-                if let Some(addr) = line
-                    .strip_prefix("ocean-runtime: listening on ")
-                    .and_then(|rest| rest.split_whitespace().next())
-                    .and_then(|addr| addr.parse().ok())
+                let event: Option<Value> = serde_json::from_str(&line).ok();
+                if let Some(event) = event
+                    && event["message"] == "listening"
                 {
-                    break addr;
+                    break event["address"]
+                        .as_str()
+                        .and_then(|addr| addr.parse().ok())
+                        .unwrap_or_else(|| panic!("no address in {line}"));
                 }
                 startup_log.push(line);
             }
         })
         .await
-        .expect("the listening line within 15 s");
+        .expect("the listening event within 15 s");
         Self {
             child,
             stderr,
@@ -98,6 +101,30 @@ impl Runtime {
     pub async fn connect(&self) -> TcpStream {
         TcpStream::connect(self.addr).await.expect("connected")
     }
+}
+
+/// The runtime's log lines, each parsed as a JSON event. A line that is not
+/// one fails the test: nothing may reach stderr unstructured.
+pub fn events(log: &str) -> Vec<Value> {
+    log.lines()
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|error| panic!("not a JSON event ({error}): {line:?}"))
+        })
+        .collect()
+}
+
+/// The events in `log` with this message.
+pub fn find(log: &str, message: &str) -> Vec<Value> {
+    events(log)
+        .into_iter()
+        .filter(|event| event["message"] == message)
+        .collect()
+}
+
+/// Whether `log` has an event with this message.
+pub fn logged(log: &str, message: &str) -> bool {
+    !find(log, message).is_empty()
 }
 
 pub struct Reply {

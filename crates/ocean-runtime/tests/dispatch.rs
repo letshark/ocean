@@ -9,7 +9,7 @@ mod common;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use common::{BIN, Runtime, alive, get, send_body};
+use common::{BIN, Runtime, alive, events, find, get, logged, send_body};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
@@ -28,13 +28,15 @@ async fn start(extra: &[&str]) -> Runtime {
 #[tokio::test(flavor = "multi_thread")]
 async fn requests_reach_php_and_answers_come_back() {
     let runtime = start(&["--workers=2"]).await;
+    let startup = runtime.startup_log.concat();
+    let ready = find(&startup, "PHP workers ready");
+    assert_eq!(ready.len(), 1, "{startup}");
+    assert_eq!(ready[0]["workers"], 2, "{startup}");
     assert!(
-        runtime
-            .startup_log
-            .iter()
-            .any(|line| line.starts_with("ocean-runtime: 2 PHP workers ready")),
-        "{:?}",
-        runtime.startup_log
+        ready[0]["script"]
+            .as_str()
+            .is_some_and(|script| script.ends_with("tests/fixtures/test-worker.php")),
+        "{startup}"
     );
     let mut stream = runtime.connect().await;
 
@@ -88,7 +90,13 @@ async fn worker_failures_become_502_and_504() {
     assert_eq!(get(&mut stream, "/crash").await.status, 502);
     assert_eq!(get(&mut stream, "/hello").await.status, 200);
 
-    // The worker cannot encode a status below 100 and exits.
+    // The worker cannot encode a status below 100, says so on stderr and
+    // exits.
+    let pid: u64 = get(&mut stream, "/pid")
+        .await
+        .text()
+        .parse()
+        .expect("a pid");
     assert_eq!(get(&mut stream, "/raw?status=99").await.status, 502);
     assert_eq!(get(&mut stream, "/hello").await.status, 200);
 
@@ -105,6 +113,35 @@ async fn worker_failures_become_502_and_504() {
     runtime.signal("TERM");
     let (success, log) = runtime.wait().await;
     assert!(success, "{log}");
+
+    // Each failure is logged with the request it cost.
+    let failed: Vec<_> = find(&log, "the worker failed, answering 502")
+        .iter()
+        .map(|event| event["uri"].clone())
+        .collect();
+    assert_eq!(failed, ["/crash", "/raw?status=99"], "{log}");
+    let timed_out = find(&log, "the worker timed out, answering 504");
+    assert_eq!(timed_out.len(), 1, "{log}");
+    assert_eq!(timed_out[0]["method"], "GET", "{log}");
+    assert_eq!(timed_out[0]["uri"], "/sleep?ms=5000", "{log}");
+
+    // What the worker wrote to stderr carries its pid, and so does its end.
+    let said = find(&log, "test worker: frame error InvalidStatus");
+    assert_eq!(said.len(), 1, "{log}");
+    let said = &said[0];
+    assert_eq!(said["target"], "php", "{log}");
+    assert_eq!(said["level"], "WARN", "{log}");
+    assert_eq!(said["worker"], pid, "{log}");
+    // A worker that failed a request can end before or after the runtime
+    // gives up on it, so it is logged as ended or as killed.
+    let gone: Vec<_> = events(&log)
+        .into_iter()
+        .filter(|event| event["message"] == "worker ended" || event["message"] == "worker killed")
+        .collect();
+    assert_eq!(gone.len(), 3, "/crash, /raw?status=99 and /sleep:\n{log}");
+    assert_eq!(gone[1]["worker"], pid, "{log}");
+    assert_eq!(gone[2]["message"], "worker killed", "/sleep:\n{log}");
+    assert_eq!(find(&log, "worker replaced").len(), 3, "{log}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -162,26 +199,49 @@ async fn a_shutdown_finishes_requests_then_stops_the_workers() {
 
     let (success, log) = runtime.wait().await;
     assert!(success, "{log}");
-    assert!(log.contains("ocean-runtime: stopped"), "{log}");
+    assert!(logged(&log, "stopped"), "{log}");
     assert!(!alive(pid), "worker {pid} survived the runtime");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_that_cannot_boot_fails_the_start_with_exit_code_1() {
-    let output = tokio::time::timeout(
-        Duration::from_secs(15),
-        Command::new(BIN)
-            .args(["--listen=127.0.0.1:0", "--worker=/nonexistent/worker.php"])
-            .output(),
-    )
-    .await
-    .expect("the runtime gives up within 15 s")
-    .expect("the binary runs");
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("ocean-runtime: PHP worker did not boot"),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("listening on"), "{stderr}");
+    let fails = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/boot-fails.php");
+    for (script, why) in [
+        (
+            Path::new("/nonexistent/worker.php"),
+            "Could not open input file: /nonexistent/worker.php",
+        ),
+        (fails.as_path(), "boot-fails: the application cannot start"),
+    ] {
+        let output = tokio::time::timeout(
+            Duration::from_secs(15),
+            Command::new(BIN)
+                .arg("--listen=127.0.0.1:0")
+                .arg("--workers=1")
+                .arg(format!("--worker={}", script.display()))
+                .output(),
+        )
+        .await
+        .expect("the runtime gives up within 15 s")
+        .expect("the binary runs");
+        assert_eq!(output.status.code(), Some(1), "{}", script.display());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let failure = find(&stderr, "cannot start the PHP workers");
+        assert_eq!(failure.len(), 1, "{stderr}");
+        assert_eq!(failure[0]["level"], "ERROR", "{stderr}");
+        assert!(
+            failure[0]["error"]
+                .as_str()
+                .is_some_and(|error| error.starts_with("PHP worker did not boot: ")),
+            "{stderr}"
+        );
+        assert!(!logged(&stderr, "listening"), "{stderr}");
+
+        // Why a worker did not boot is usually on its stderr: it reaches
+        // the log, with the worker's pid, before the runtime exits.
+        let said = find(&stderr, why);
+        assert_eq!(said.len(), 1, "{stderr}");
+        assert_eq!(said[0]["target"], "php", "{stderr}");
+        assert!(said[0]["worker"].is_u64(), "{stderr}");
+    }
 }

@@ -1,9 +1,14 @@
 //! The binary end to end: it serves on the address it logs, and SIGTERM
 //! (what `docker stop` sends) or SIGINT (Ctrl-C) stops it with exit code 0.
+//! Its log is JSON by default and text on request.
 
 mod common;
 
-use common::{BIN, Runtime, get};
+use std::process::Stdio;
+use std::time::Duration;
+
+use common::{BIN, Runtime, events, find, get, logged};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
 const ARGS: &[&str] = &["--threads=1", "--drain-timeout=1"];
@@ -16,11 +21,11 @@ async fn stops_cleanly_on(signal: &str) {
     runtime.signal(signal);
     let (success, log) = runtime.wait().await;
     assert!(success, "{signal}: {log}");
-    assert!(
-        log.contains("ocean-runtime: shutting down\n"),
-        "{signal}: {log:?}"
-    );
-    assert!(log.contains("ocean-runtime: stopped"), "{signal}: {log:?}");
+    let shutting_down = find(&log, "shutting down");
+    assert_eq!(shutting_down.len(), 1, "{signal}: {log}");
+    assert_eq!(shutting_down[0]["level"], "INFO", "{log}");
+    assert_eq!(shutting_down[0]["signal"], format!("SIG{signal}"), "{log}");
+    assert!(logged(&log, "stopped"), "{signal}: {log}");
 }
 
 #[tokio::test]
@@ -66,8 +71,62 @@ async fn a_busy_address_fails_with_exit_code_1() {
         .expect("the binary runs");
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let failure = find(&stderr, "cannot listen");
+    assert_eq!(failure.len(), 1, "{stderr}");
+    assert_eq!(failure[0]["level"], "ERROR", "{stderr}");
+    assert_eq!(failure[0]["address"], addr.to_string(), "{stderr}");
     assert!(
-        stderr.contains(&format!("ocean-runtime: cannot listen on {addr}: ")),
+        failure[0]["error"]
+            .as_str()
+            .is_some_and(|error| !error.is_empty()),
         "{stderr}"
     );
+}
+
+#[tokio::test]
+async fn every_log_line_is_json_by_default() {
+    let runtime = Runtime::start(ARGS).await;
+    // Each startup line keeps its newline.
+    let startup = runtime.startup_log.concat();
+    runtime.signal("TERM");
+    let (success, log) = runtime.wait().await;
+    assert!(success, "{log}");
+    // events() fails on any line that is not a JSON object.
+    for event in events(&startup).iter().chain(&events(&log)) {
+        assert!(event["timestamp"].is_string(), "{event}");
+        assert!(event["level"].is_string(), "{event}");
+        assert!(event["target"].is_string(), "{event}");
+    }
+}
+
+#[tokio::test]
+async fn the_text_format_is_for_people() {
+    let mut child = Command::new(BIN)
+        .args(["--listen=127.0.0.1:0", "--threads=1", "--log-format=text"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("the binary starts");
+    let mut stderr = BufReader::new(child.stderr.take().expect("stderr is piped"));
+    let mut seen = Vec::new();
+    let listening = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let mut line = String::new();
+            let read = stderr.read_line(&mut line).await.expect("readable");
+            assert_ne!(read, 0, "the runtime exited: {seen:?}");
+            if line.contains(" listening ") {
+                break line;
+            }
+            seen.push(line);
+        }
+    })
+    .await
+    .expect("the listening line within 15 s");
+    assert!(!listening.starts_with('{'), "{listening}");
+    assert!(
+        listening.contains(" INFO ocean_runtime: listening address=127.0.0.1:"),
+        "{listening}"
+    );
+    assert!(listening.trim_end().ends_with(" threads=1"), "{listening}");
 }

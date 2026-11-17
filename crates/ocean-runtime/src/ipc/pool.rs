@@ -24,6 +24,10 @@
 //! An exchange with a worker always runs to completion, even when the caller
 //! stops waiting (a client disconnects): a worker left with half a frame
 //! written or its answer unread could not be reused.
+//!
+//! A worker's stderr is read line by line and logged as events with target
+//! `php` and the worker's pid, so PHP's messages carry the process they came
+//! from and stay in the runtime's log format.
 
 use std::ffi::OsString;
 use std::future::Future;
@@ -39,12 +43,13 @@ use std::time::{Duration, Instant};
 use std::{error, fmt, io};
 
 use bytes::Bytes;
-use tokio::io::BufReader;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStderr, Command};
 use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, oneshot};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
+use tracing::{error, info, warn};
 
 use super::frame::{self, FrameError, Request, Response, WorkerMessage};
 
@@ -63,6 +68,14 @@ const MAX_ATTEMPTS: usize = 3;
 
 /// Read buffer for a worker's output: most responses arrive in one read.
 const READ_BUFFER: usize = 64 * 1024;
+
+/// Longest piece of a worker's stderr logged as one event; a longer line is
+/// split, so a worker cannot make the runtime buffer without bound.
+const MAX_STDERR_LINE: u64 = 16 * 1024;
+
+/// How long a worker's last stderr lines may take to arrive after it ended.
+/// A process it started that keeps stderr open must not hold the pool up.
+const STDERR_GRACE: Duration = Duration::from_millis(500);
 
 type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -229,16 +242,20 @@ impl Worker {
             .args(&pool.command.args)
             .stdin(OwnedFd::from(theirs))
             .stdout(OwnedFd::from(theirs_out))
-            // The worker's stderr (logs, stray output) goes to ours.
-            .stderr(Stdio::inherit())
+            // Logged by forward_stderr.
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let child = command.spawn().map_err(PoolError::Spawn)?;
+        let mut child = command.spawn().map_err(PoolError::Spawn)?;
         // Closes our copies of the worker's end, so the worker exiting reads
         // as end of stream.
         drop(command);
         let Some(pid) = child.id() else {
             return Err(PoolError::Boot(BootError::Exited));
         };
+        let stderr = child
+            .stderr
+            .take()
+            .map(|stderr| tokio::spawn(forward_stderr(pid, stderr)));
 
         ours.set_nonblocking(true).map_err(PoolError::Spawn)?;
         let (read, input) = tokio::net::UnixStream::from_std(ours)
@@ -258,8 +275,10 @@ impl Worker {
             Err(_) => Err(BootError::NotReady(boot_timeout)),
         };
         if let Err(error) = ready {
-            // kill_on_drop ends the process.
+            // kill_on_drop ends the process. What it wrote to stderr is
+            // usually why it did not boot: let that reach the log first.
             drop(child);
+            finish_stderr(stderr).await;
             return Err(PoolError::Boot(error));
         }
 
@@ -271,6 +290,7 @@ impl Worker {
             Arc::downgrade(pool),
             child,
             pid,
+            stderr,
             Arc::clone(&dead),
             killed,
             exit_sender,
@@ -335,32 +355,83 @@ fn left_request_unread(error: &PoolError) -> bool {
     matches!(error, PoolError::Io(error) if error.kind() == io::ErrorKind::ConnectionReset)
 }
 
+/// Logs each line of a worker's stderr as a warning: a worker that behaves
+/// writes nothing there, since its output goes through frames.
+async fn forward_stderr(pid: u32, stderr: ChildStderr) {
+    let mut reader = BufReader::new(stderr);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match (&mut reader)
+            .take(MAX_STDERR_LINE)
+            .read_until(b'\n', &mut line)
+            .await
+        {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim_end();
+        if !text.is_empty() {
+            warn!(target: "php", worker = pid, "{text}");
+        }
+    }
+}
+
+/// Waits for a worker's stderr to be logged to its end, up to
+/// [`STDERR_GRACE`].
+async fn finish_stderr(stderr: Option<JoinHandle<()>>) {
+    if let Some(stderr) = stderr {
+        let _ = tokio::time::timeout(STDERR_GRACE, stderr).await;
+    }
+}
+
+/// Logs how a worker ended, unless it exited with 0 (after a stop frame).
+fn log_end(pid: u32, status: io::Result<std::process::ExitStatus>) {
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(status) => warn!(worker = pid, %status, "worker ended"),
+        Err(error) => error!(worker = pid, %error, "waiting for the worker failed"),
+    }
+}
+
 /// Owns a worker process until it ends, then replaces it.
 async fn watch(
     pool: Weak<Pool>,
     mut child: Child,
     pid: u32,
+    stderr: Option<JoinHandle<()>>,
     dead: Arc<AtomicBool>,
     killed: oneshot::Receiver<()>,
     exited: oneshot::Sender<()>,
 ) {
-    tokio::select! {
+    // How it ended; `None` if it was killed.
+    let ended = tokio::select! {
         status = child.wait() => {
             dead.store(true, Ordering::Release);
-            match status {
-                Ok(status) if status.success() => {}
-                Ok(status) => eprintln!("ocean-runtime: worker {pid} ended: {status}"),
-                Err(error) => eprintln!("ocean-runtime: worker {pid}: wait failed: {error}"),
-            }
+            Some(status)
         }
         // The Worker was dropped (failed request, timeout, stop timeout).
         _ = killed => {
             dead.store(true, Ordering::Release);
-            // kill() also reaps the process.
-            let _ = child.kill().await;
+            // A worker that failed a request may have ended already.
+            if let Ok(Some(status)) = child.try_wait() {
+                Some(Ok(status))
+            } else {
+                // kill() also reaps the process.
+                let _ = child.kill().await;
+                None
+            }
         }
-    }
+    };
     let lost_at = Instant::now();
+    // Its last stderr lines come before the news that it ended.
+    finish_stderr(stderr).await;
+    if let Some(status) = ended {
+        log_end(pid, status);
+    } else {
+        warn!(worker = pid, "worker killed");
+    }
 
     if let Some(pool) = pool.upgrade() {
         pool.admitted.fetch_sub(1, Ordering::AcqRel);
@@ -527,11 +598,11 @@ impl Pool {
             && let Some(rss) = rss_bytes(worker.pid)
             && rss > limit
         {
-            eprintln!(
-                "ocean-runtime: worker {} uses {} MiB, above the {} MiB limit; replacing it",
-                worker.pid,
-                rss / (1024 * 1024),
-                limit / (1024 * 1024)
+            warn!(
+                worker = worker.pid,
+                rss_mib = rss / (1024 * 1024),
+                limit_mib = limit / (1024 * 1024),
+                "worker above the memory limit; replacing it"
             );
             {
                 let mut stats = self.restarts.lock().unwrap_or_else(PoisonError::into_inner);
@@ -572,9 +643,11 @@ impl Pool {
                 match Worker::spawn(&self).await {
                     Ok(worker) => {
                         let took = lost_at.elapsed();
-                        eprintln!(
-                            "ocean-runtime: worker {pid} replaced by {} in {took:?}",
-                            worker.pid
+                        info!(
+                            worker = pid,
+                            replacement = worker.pid,
+                            took = ?took,
+                            "worker replaced"
                         );
                         {
                             let mut stats =
@@ -586,7 +659,12 @@ impl Pool {
                         return;
                     }
                     Err(error) => {
-                        eprintln!("ocean-runtime: {error}; retrying in {RESPAWN_BACKOFF:?}");
+                        error!(
+                            worker = pid,
+                            %error,
+                            retry_in = ?RESPAWN_BACKOFF,
+                            "cannot replace the worker"
+                        );
                         tokio::time::sleep(RESPAWN_BACKOFF).await;
                     }
                 }

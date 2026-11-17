@@ -26,6 +26,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use hyper_util::server::graceful::GracefulShutdown;
 use tokio::net::TcpListener;
+use tracing::{error, warn};
 
 use crate::ipc::frame;
 use crate::ipc::pool::{Pool, PoolError};
@@ -110,7 +111,7 @@ pub async fn serve(
                 let stream = match accepted {
                     Ok((stream, _)) => stream,
                     Err(error) => {
-                        eprintln!("ocean-runtime: accept failed: {error}");
+                        warn!(%error, "accept failed");
                         tokio::time::sleep(ACCEPT_BACKOFF).await;
                         continue;
                     }
@@ -118,7 +119,7 @@ pub async fn serve(
                 // Small responses: send them at once instead of waiting for
                 // Nagle's algorithm.
                 if let Err(error) = stream.set_nodelay(true) {
-                    eprintln!("ocean-runtime: set_nodelay failed: {error}");
+                    warn!(%error, "set_nodelay failed");
                 }
                 let app = app.clone();
                 let service = service_fn(move |request| {
@@ -191,15 +192,21 @@ async fn php(pool: &Arc<Pool>, request: Request<Incoming>) -> Response<Full<Byte
         body,
     };
 
+    // Not named `target`: that key is the event's own (its module).
+    let method = String::from_utf8_lossy(&request.method);
+    let uri = String::from_utf8_lossy(&request.target);
     match pool.handle(&request).await {
         Ok(response) => into_http(response).unwrap_or_else(|reason| {
-            eprintln!("ocean-runtime: invalid response from a worker: {reason}");
+            error!(%method, %uri, %reason, "invalid response from a worker, answering 502");
             text(StatusCode::BAD_GATEWAY, "Bad Gateway\n")
         }),
         Err(PoolError::Closed) => text(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable\n"),
-        Err(PoolError::Timeout) => text(StatusCode::GATEWAY_TIMEOUT, "Gateway Timeout\n"),
+        Err(PoolError::Timeout) => {
+            error!(%method, %uri, "the worker timed out, answering 504");
+            text(StatusCode::GATEWAY_TIMEOUT, "Gateway Timeout\n")
+        }
         Err(error) => {
-            eprintln!("ocean-runtime: {error}");
+            error!(%method, %uri, %error, "the worker failed, answering 502");
             text(StatusCode::BAD_GATEWAY, "Bad Gateway\n")
         }
     }

@@ -8,9 +8,11 @@ use std::thread;
 use std::time::Duration;
 
 use crate::ipc::pool::DEFAULT_REQUEST_TIMEOUT;
+use crate::log;
 
 /// The usage line printed with every argument error.
 pub const USAGE: &str = "usage: ocean-runtime [--listen=ADDR] [--threads=N] [--drain-timeout=SECONDS] \
+     [--log-format=json|text] \
      [--worker=SCRIPT [--php=PATH] [--workers=N] [--request-timeout=SECONDS] [--max-worker-rss=MIB]] \
      | --version";
 
@@ -43,6 +45,8 @@ pub struct Config {
     pub threads: NonZeroUsize,
     /// Time open connections get to finish once shutdown starts.
     pub drain_timeout: Duration,
+    /// How log events are written; JSON by default.
+    pub log_format: log::Format,
     /// The PHP workers; `None` without `--worker`, when only the runtime's
     /// own routes are served.
     pub workers: Option<WorkerConfig>,
@@ -92,6 +96,7 @@ impl Command {
             listen: DEFAULT_LISTEN,
             threads: cpus,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
+            log_format: log::Format::default(),
             workers: None,
         };
         let mut script = None;
@@ -117,6 +122,7 @@ impl Command {
                 "--drain-timeout" => {
                     config.drain_timeout = Duration::from_secs(parse(name, value)?);
                 }
+                "--log-format" => config.log_format = parse(name, value)?,
                 "--worker" => script = Some(PathBuf::from(non_empty(name, value)?)),
                 "--php" => workers.php = PathBuf::from(non_empty(name, value)?),
                 "--workers" => workers.count = at_least_one(name, value)?,
@@ -196,6 +202,7 @@ mod tests {
         assert_eq!(config.listen, "0.0.0.0:8080".parse().unwrap());
         assert!(config.threads.get() >= 1);
         assert_eq!(config.drain_timeout, Duration::from_secs(5));
+        assert_eq!(config.log_format, log::Format::Json);
         assert_eq!(config.workers, None);
 
         let workers = serve_config(&["--worker=w.php"]).workers.unwrap();
@@ -212,6 +219,7 @@ mod tests {
             "--listen=127.0.0.1:9000",
             "--threads=3",
             "--drain-timeout=0",
+            "--log-format=text",
             "--worker=/srv/worker.php",
             "--php=/usr/local/bin/php",
             "--workers=2",
@@ -221,6 +229,7 @@ mod tests {
         assert_eq!(config.listen, "127.0.0.1:9000".parse().unwrap());
         assert_eq!(config.threads.get(), 3);
         assert_eq!(config.drain_timeout, Duration::ZERO);
+        assert_eq!(config.log_format, log::Format::Text);
         assert_eq!(
             config.workers,
             Some(WorkerConfig {
@@ -247,6 +256,10 @@ mod tests {
             (&["--drain-timeout=-1"], "--drain-timeout"),
             (&["--drain-timeout=1.5"], "--drain-timeout"),
             (&["--worker="], "--worker: empty"),
+            (
+                &["--log-format=yaml"],
+                "--log-format \"yaml\": expected json or text",
+            ),
             (
                 &["--worker=w.php", "--workers=0"],
                 "--workers \"0\": must be at least 1",

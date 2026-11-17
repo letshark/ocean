@@ -32,7 +32,7 @@ final class LoopTest extends TestCase
         );
 
         self::assertTrue($run['result']->isOk());
-        self::assertSame(Codec::readyFrame(), $run['frames'][0]);
+        self::assertSame(Codec::readyFrame(), self::frame($run, 0));
         self::assertSame(
             [[200, [['x-target', '/a']], 'GET '], [200, [['x-target', '/b']], 'POST body']],
             array_map(self::decodeResponse(...), \array_slice($run['frames'], 1)),
@@ -46,7 +46,7 @@ final class LoopTest extends TestCase
 
         self::assertTrue($run['result']->isOk());
         self::assertCount(2, $run['frames']);
-        self::assertSame([204, [], ''], self::decodeResponse($run['frames'][1]));
+        self::assertSame([204, [], ''], self::decodeResponse(self::frame($run, 1)));
     }
 
     public function testAnExceptionCostsOneRequestNotTheWorker(): void
@@ -61,9 +61,9 @@ final class LoopTest extends TestCase
         self::assertTrue($run['result']->isOk());
         self::assertSame(
             [500, [['content-type', 'text/plain; charset=utf-8']], "Internal Server Error\n"],
-            self::decodeResponse($run['frames'][1]),
+            self::decodeResponse(self::frame($run, 1)),
         );
-        self::assertSame([200, [], 'fine'], self::decodeResponse($run['frames'][2]));
+        self::assertSame([200, [], 'fine'], self::decodeResponse(self::frame($run, 2)));
         self::assertStringContainsString('ocean-worker: uncaught RuntimeException: boom in ', $run['log']);
         self::assertStringContainsString('answering GET /throw with 500', $run['log']);
     }
@@ -76,7 +76,7 @@ final class LoopTest extends TestCase
         );
 
         self::assertTrue($run['result']->isOk());
-        self::assertSame(500, self::decodeResponse($run['frames'][1])[0]);
+        self::assertSame(500, self::decodeResponse(self::frame($run, 1))[0]);
         self::assertStringContainsString('the response to GET /bad cannot be sent (InvalidStatus)', $run['log']);
     }
 
@@ -136,6 +136,18 @@ final class LoopTest extends TestCase
         rewind($log);
 
         return ['result' => $result, 'frames' => $frames, 'log' => (string) stream_get_contents($log)];
+    }
+
+    /**
+     * The frame at $index of a run, failing clearly when it was not written.
+     *
+     * @param array{frames: list<string>, ...} $run
+     */
+    private static function frame(array $run, int $index): string
+    {
+        self::assertArrayHasKey($index, $run['frames'], \sprintf('frame %d was not written (frames written: %d)', $index, \count($run['frames'])));
+
+        return $run['frames'][$index];
     }
 
     /**

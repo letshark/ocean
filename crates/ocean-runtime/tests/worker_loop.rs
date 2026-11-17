@@ -23,31 +23,25 @@ async fn the_loop_serves_requests_and_survives_application_failures() {
 
     let hello = get(&mut stream, "/hello").await;
     assert_eq!(
-        (hello.status, hello.body.as_slice()),
-        (200, &b"Hello, World!"[..])
+        (hello.status, hello.text().as_str()),
+        (200, "Hello, World!")
     );
-    let pid = String::from_utf8(get(&mut stream, "/pid").await.body).expect("UTF-8");
+    let pid = get(&mut stream, "/pid").await.text();
 
     // Output on stdout would corrupt the next frame; it reaches the log.
     let noisy = get(&mut stream, "/noisy").await;
-    assert_eq!(
-        (noisy.status, noisy.body.as_slice()),
-        (200, &b"still fine"[..])
-    );
+    assert_eq!((noisy.status, noisy.text().as_str()), (200, "still fine"));
 
     // An exception and an unsendable response each cost one request.
     let thrown = get(&mut stream, "/throw").await;
     assert_eq!(
-        (thrown.status, thrown.body.as_slice()),
-        (500, &b"Internal Server Error\n"[..])
+        (thrown.status, thrown.text().as_str()),
+        (500, "Internal Server Error\n")
     );
     assert_eq!(get(&mut stream, "/bad-status").await.status, 500);
 
     // The same worker is still serving: nothing was replaced.
-    assert_eq!(
-        String::from_utf8(get(&mut stream, "/pid").await.body).expect("UTF-8"),
-        pid
-    );
+    assert_eq!(get(&mut stream, "/pid").await.text(), pid);
     assert_eq!(get(&mut stream, "/hello").await.status, 200);
 
     runtime.signal("TERM");

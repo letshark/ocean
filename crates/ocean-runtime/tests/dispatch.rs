@@ -40,7 +40,7 @@ async fn requests_reach_php_and_answers_come_back() {
 
     let hello = get(&mut stream, "/hello").await;
     assert_eq!(hello.status, 200);
-    assert_eq!(hello.body, b"Hello, World!");
+    assert_eq!(hello.text(), "Hello, World!");
     assert_eq!(hello.header("content-type"), ["text/plain; charset=utf-8"]);
 
     // The runtime's own routes stay with the runtime.
@@ -55,7 +55,17 @@ async fn requests_reach_php_and_answers_come_back() {
     let echo = send_body(&mut stream, "POST", "/echo", &body).await;
     assert_eq!(echo.status, 200);
     assert_eq!(echo.header("x-method"), ["POST"]);
-    assert_eq!(echo.body, body);
+    // Compared without printing a mismatch: that would be a million numbers.
+    assert!(
+        echo.body == body,
+        "the echoed body differs: {} bytes back of {}, first difference at byte {:?}",
+        echo.body.len(),
+        body.len(),
+        echo.body
+            .iter()
+            .zip(&body)
+            .position(|(back, sent)| back != sent)
+    );
 
     // Framing headers from PHP are replaced by hyper's own.
     let raw = get(&mut stream, "/raw?status=201").await;
@@ -135,8 +145,9 @@ async fn a_body_over_the_limit_gets_413() {
 async fn a_shutdown_finishes_requests_then_stops_the_workers() {
     let runtime = start(&["--workers=1"]).await;
     let mut stream = runtime.connect().await;
-    let pid: u32 = String::from_utf8(get(&mut stream, "/pid").await.body)
-        .expect("UTF-8")
+    let pid: u32 = get(&mut stream, "/pid")
+        .await
+        .text()
         .parse()
         .expect("a pid");
 
@@ -147,7 +158,7 @@ async fn a_shutdown_finishes_requests_then_stops_the_workers() {
 
     let reply = in_flight.await.expect("no panic");
     assert_eq!(reply.status, 200);
-    assert_eq!(reply.body, b"slept");
+    assert_eq!(reply.text(), "slept");
 
     let (success, log) = runtime.wait().await;
     assert!(success, "{log}");

@@ -116,6 +116,12 @@ impl Reply {
             .map(|line| line[prefix.len()..].to_owned())
             .collect()
     }
+
+    /// The body as text, invalid UTF-8 replaced, so a failed assertion
+    /// prints words instead of bytes.
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
 }
 
 /// Sends a request without a body and reads the response. A `HEAD`

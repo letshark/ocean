@@ -77,10 +77,19 @@ RUN dirs=(); for d in src tests; do [[ -d $d ]] && dirs+=("$d"); done; \
 RUN composer dump-autoload --dev --optimize --strict-psr
 # The target cache is keyed per PHP image: crates built against one PHP's
 # headers must not be reused with another's.
+#
+# Cargo decides whether a workspace crate is fresh by comparing its
+# sources' modification times with the cached artifacts. The cache is
+# shared by every build on a host, including builds of other trees (a
+# copy with a deliberate defect, another branch), so a source older than
+# such an artifact would reuse code that is not in this tree. Touching
+# every workspace source first makes the workspace crates always rebuild;
+# third-party crates stay cached, fingerprinted by their versions.
 ARG PHP_IMAGE
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,id=ocean-ci-target-${PHP_IMAGE} \
-    cargo fmt --all --check \
+    find crates Cargo.toml Cargo.lock -type f -exec touch {} + \
+    && cargo fmt --all --check \
     && cargo clippy --locked --workspace --all-targets \
     && cargo test --locked --workspace --no-fail-fast
 RUN phpunit

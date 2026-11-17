@@ -189,10 +189,16 @@ pub async fn read_reply(stream: &mut TcpStream, with_body: bool) -> Reply {
     if !with_body {
         return reply;
     }
-    let length: usize = reply.header("content-length")[0]
+    // Every response the runtime sends has a content-length: hyper sets it
+    // from the full body. Its absence means framing went wrong (a chunked
+    // body, for example).
+    let length: usize = reply
+        .header("content-length")
+        .first()
+        .unwrap_or_else(|| panic!("the response has no content-length header:\n{}", reply.head))
         .trim()
         .parse()
-        .expect("a content-length");
+        .expect("a numeric content-length");
     while buffer.len() < head_end + length {
         let read = read_some(stream, &mut chunk).await;
         assert_ne!(read, 0, "connection closed before the body ended");

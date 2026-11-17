@@ -349,11 +349,19 @@ async fn a_worker_above_the_memory_limit_is_replaced_after_its_request() {
     assert_eq!(pool.restart_stats().memory_retirements, 0);
 
     // 80 MiB more crosses it: the request still succeeds.
-    body_of(&pool, "/grow?mb=80").await;
+    let usage = body_of(&pool, "/grow?mb=80").await;
     assert!(
         eventually(|| pool.restart_stats().count == 1).await,
-        "no replacement: {:?}",
-        pool.restart_stats()
+        "no replacement: {:?}; PHP reports {usage} MiB; /proc/{first}/status: {}",
+        pool.restart_stats(),
+        std::fs::read_to_string(format!("/proc/{first}/status")).map_or_else(
+            |error| error.to_string(),
+            |status| status
+                .lines()
+                .filter(|line| line.starts_with("Vm") || line.starts_with("State"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
     );
     assert_eq!(pool.restart_stats().memory_retirements, 1);
     assert!(

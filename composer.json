@@ -14,6 +14,7 @@
     },
     "autoload-dev": {
         "psr-4": {
+            "Ocean\\TestApps\\Hello\\": "tests/apps/hello/src/",
             "Ocean\\Tests\\": "tests/php/"
         }
     },

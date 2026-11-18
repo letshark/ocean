@@ -58,11 +58,30 @@ impl Artifact {
     /// Like [`Self::running_after`], with these routes, as
     /// `(method, path)`.
     pub fn with_routes(prelude: &str, fixture: &str, routes: &[(&str, &str)]) -> Self {
-        let artifact = Self::empty();
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures")
             .join(fixture);
-        let quoted = fixture
+        let routes = routes
+            .iter()
+            .map(|(method, path)| (*method, *path, "Ocean\\Tests\\Fixture"))
+            .collect::<Vec<_>>();
+        Self::create(prelude, &fixture, TEST_BUILD, &routes)
+    }
+
+    /// An artifact around an application's own worker script (`script`,
+    /// relative to the repository root), with its build id and its routes
+    /// as `(method, path, action)`: the manifest `sea build` would write
+    /// next to the script it generated.
+    pub fn for_app(script: &str, build: &str, routes: &[(&str, &str, &str)]) -> Self {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(script);
+        Self::create("", &script, build, routes)
+    }
+
+    fn create(prelude: &str, script: &Path, build: &str, routes: &[(&str, &str, &str)]) -> Self {
+        let artifact = Self::empty();
+        let quoted = script
             .display()
             .to_string()
             .replace('\\', "\\\\")
@@ -79,12 +98,12 @@ impl Artifact {
         ocean_artifact::write(
             &artifact.dir,
             &Manifest {
-                build: TEST_BUILD.to_owned(),
+                build: build.to_owned(),
                 worker: "worker.php".to_owned(),
                 routes: routes
                     .iter()
-                    .map(|(method, path)| {
-                        Route::new(method, path, "Ocean\\Tests\\Fixture").expect("a valid route")
+                    .map(|(method, path, action)| {
+                        Route::new(method, path, action).expect("a valid route")
                     })
                     .collect(),
             },

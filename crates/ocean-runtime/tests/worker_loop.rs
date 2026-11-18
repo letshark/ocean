@@ -1,12 +1,14 @@
 //! The PHP worker loop (`Ocean\Worker\Loop`) under the real runtime, with
 //! `tests/fixtures/app-worker.php`: stray output goes to the log instead of
-//! breaking frames, and an application failure costs one request, not the
-//! worker. Needs `php` on the PATH and the Composer autoloader at the
+//! breaking frames, an application failure costs one request, not the
+//! worker, and an idle worker outlives PHP's socket read timeout. Needs `php` on the PATH and the Composer autoloader at the
 //! repository root.
 
 mod common;
 
-use common::{Runtime, alive, events, find, get, logged};
+use std::time::Duration;
+
+use common::{Artifact, Runtime, alive, events, find, get, logged};
 
 async fn start() -> Runtime {
     Runtime::start("app-worker.php", &["--threads=1", "--workers=1"]).await
@@ -91,4 +93,26 @@ async fn the_loop_serves_requests_and_survives_application_failures() {
         "a worker was replaced:\n{log}"
     );
     assert!(!alive(pid), "worker {pid} survived the runtime");
+}
+
+/// PHP gives the worker's socket a read timeout, `default_socket_timeout`
+/// (60 s), after which a read returns nothing, as at the end of the
+/// stream. The worker must keep waiting instead of exiting: here the
+/// timeout is 0.2 s and the worker idles for 1.2 s.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_worker_outlives_its_read_timeout() {
+    let artifact =
+        Artifact::running_after("stream_set_timeout(STDIN, 0, 200000);", "app-worker.php");
+    let runtime = Runtime::start_artifact(artifact, &["--threads=1", "--workers=1"]).await;
+    let mut stream = runtime.connect().await;
+    let pid = get(&mut stream, "/pid").await.text();
+
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(get(&mut stream, "/pid").await.text(), pid);
+
+    runtime.signal("TERM");
+    let (success, log) = runtime.wait().await;
+    assert!(success, "{log}");
+    assert!(!logged(&log, "worker ended"), "{log}");
+    assert!(!logged(&log, "worker replaced"), "{log}");
 }

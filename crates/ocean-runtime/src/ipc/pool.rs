@@ -410,10 +410,12 @@ async fn finish_stderr(stderr: Option<JoinHandle<()>>) {
     }
 }
 
-/// Logs how a worker ended, unless it exited with 0 (after a stop frame).
-fn log_end(pid: u32, status: io::Result<std::process::ExitStatus>) {
+/// Logs how a worker ended, unless it exited with 0 while the pool stops
+/// (after its stop frame). Outside a stop, a clean exit is still news: the
+/// worker left on its own and is replaced.
+fn log_end(pid: u32, status: io::Result<std::process::ExitStatus>, stopping: bool) {
     match status {
-        Ok(status) if status.success() => {}
+        Ok(status) if status.success() && stopping => {}
         Ok(status) => warn!(worker = pid, %status, "worker ended"),
         Err(error) => error!(worker = pid, %error, "waiting for the worker failed"),
     }
@@ -451,13 +453,15 @@ async fn watch(
     let lost_at = Instant::now();
     // Its last stderr lines come before the news that it ended.
     finish_stderr(stderr).await;
+    let pool = pool.upgrade();
     if let Some(status) = ended {
-        log_end(pid, status);
+        let stopping = pool.as_ref().is_none_or(|pool| pool.available.is_closed());
+        log_end(pid, status, stopping);
     } else {
         warn!(worker = pid, "worker killed");
     }
 
-    if let Some(pool) = pool.upgrade() {
+    if let Some(pool) = pool {
         pool.admitted.fetch_sub(1, Ordering::AcqRel);
         pool.forget_idle(pid);
         let _ = exited.send(());

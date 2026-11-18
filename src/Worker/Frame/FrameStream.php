@@ -74,13 +74,21 @@ final readonly class FrameStream
         return Result::ok(null);
     }
 
-    /** Up to $length bytes; fewer only when the stream ends first. */
+    /**
+     * Up to $length bytes; fewer only when the stream ends first. A read
+     * timeout is not an end: PHP gives a socket default_socket_timeout
+     * (60 s by default), after which fread() fails as at the end, and an
+     * idle worker waits for its next request however long it takes.
+     */
     private function readUpTo(int $length): string
     {
         $data = '';
         while (\strlen($data) < $length) {
             $chunk = fread($this->stream, $length - \strlen($data));
             if ($chunk === false || $chunk === '') {
+                if (stream_get_meta_data($this->stream)['timed_out']) {
+                    continue;
+                }
                 break;
             }
             $data .= $chunk;

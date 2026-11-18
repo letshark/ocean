@@ -29,6 +29,28 @@ final class FrameStreamTest extends TestCase
         self::assertNull(self::valueOf((new FrameStream(self::streamWith('')))->read()));
     }
 
+    public function testAReadTimeoutIsNotTheEndOfTheStream(): void
+    {
+        // A socket whose writer, another PHP process, is silent for longer
+        // than the reader's timeout before each half of a frame.
+        $process = proc_open(
+            [\PHP_BINARY, '-r', 'usleep(300000); fwrite(STDOUT, "\x00\x00\x00\x02"); usleep(300000); fwrite(STDOUT, "hi");'],
+            [1 => ['socket']],
+            $pipes,
+        );
+        self::assertIsResource($process);
+        stream_set_timeout($pipes[1], 0, 50000);
+
+        try {
+            $stream = new FrameStream($pipes[1]);
+            self::assertSame('hi', self::valueOf($stream->read()));
+            self::assertNull(self::valueOf($stream->read()));
+        } finally {
+            fclose($pipes[1]);
+            proc_close($process);
+        }
+    }
+
     public function testRefusesAStreamThatEndsInsideAFrame(): void
     {
         foreach (["\x00\x00", "\x00\x00\x00\x03a"] as $bytes) {

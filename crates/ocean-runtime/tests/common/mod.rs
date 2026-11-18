@@ -41,6 +41,12 @@ impl Artifact {
     /// `tests/fixtures/`: it stands in for the script `sea build` will
     /// generate.
     pub fn running(fixture: &str) -> Self {
+        Self::running_after("", fixture)
+    }
+
+    /// Like [`Self::running`], with the PHP statements `prelude` run
+    /// first.
+    pub fn running_after(prelude: &str, fixture: &str) -> Self {
         let artifact = Self::empty();
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures")
@@ -52,7 +58,7 @@ impl Artifact {
             .replace('\'', "\\'");
         std::fs::write(
             artifact.dir.join("worker.php"),
-            format!("<?php\n\ndeclare(strict_types=1);\n\nrequire '{quoted}';\n"),
+            format!("<?php\n\ndeclare(strict_types=1);\n\n{prelude}\nrequire '{quoted}';\n"),
         )
         .expect("worker script written");
         ocean_artifact::write(
@@ -95,7 +101,11 @@ impl Runtime {
     /// `fixture` and `args`, and waits for its "listening" event, which
     /// names the address.
     pub async fn start(fixture: &str, args: &[&str]) -> Self {
-        let artifact = Artifact::running(fixture);
+        Self::start_artifact(Artifact::running(fixture), args).await
+    }
+
+    /// Like [`Self::start`], on a prepared artifact.
+    pub async fn start_artifact(artifact: Artifact, args: &[&str]) -> Self {
         let mut command = Command::new(BIN);
         command.arg(artifact.arg()).args(args);
         Self::spawn(command, artifact).await

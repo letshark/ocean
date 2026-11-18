@@ -1,8 +1,8 @@
 //! The binary with real PHP workers (`tests/fixtures/test-worker.php`):
 //! requests reach PHP and come back, worker failures become 502 and 504,
-//! large bodies 413, and a shutdown drains requests before it stops the
-//! workers. Needs `php` on the PATH and the Composer autoloader at the
-//! repository root.
+//! large bodies 413, a worker that quits is logged and replaced, and a
+//! shutdown drains requests before it stops the workers. Needs `php` on
+//! the PATH and the Composer autoloader at the repository root.
 
 mod common;
 
@@ -215,6 +215,34 @@ async fn a_shutdown_finishes_requests_then_stops_the_workers() {
     assert!(success, "{log}");
     assert!(logged(&log, "stopped"), "{log}");
     assert!(!alive(pid), "worker {pid} survived the runtime");
+}
+
+/// A worker that exits with 0 while the runtime serves left on its own:
+/// that is logged with its status, then it is replaced. (A worker stopped
+/// by the runtime also exits with 0, and that is not news.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_that_exits_on_its_own_is_logged_and_replaced() {
+    let runtime = start(&["--workers=1"]).await;
+    let mut stream = runtime.connect().await;
+    let pid: u64 = get(&mut stream, "/pid")
+        .await
+        .text()
+        .parse()
+        .expect("a pid");
+    assert_eq!(get(&mut stream, "/quit").await.text(), "bye");
+    assert_eq!(get(&mut stream, "/hello").await.status, 200);
+
+    runtime.signal("TERM");
+    let (success, log) = runtime.wait().await;
+    assert!(success, "{log}");
+    let ended = find(&log, "worker ended");
+    assert_eq!(ended.len(), 1, "only the worker that quit:\n{log}");
+    assert_eq!(ended[0]["level"], "WARN", "{log}");
+    assert_eq!(ended[0]["worker"], pid, "{log}");
+    assert_eq!(ended[0]["status"], "exit status: 0", "{log}");
+    let replaced = find(&log, "worker replaced");
+    assert_eq!(replaced.len(), 1, "{log}");
+    assert_eq!(replaced[0]["worker"], pid, "{log}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -12,7 +12,8 @@ declare(strict_types=1);
 // Routes: /hello, /echo (method header, body unchanged), /pid, /crash (the
 // worker kills itself after reading the request), /sleep?ms=N, /grow?mb=N
 // (keeps N MiB allocated, to cross a memory limit), /raw?status=N (answers
-// with that status and a header PHP must not set: transfer-encoding).
+// with that status and a header PHP must not set: transfer-encoding),
+// /quit (answers, then the worker exits with 0 on its own).
 
 require \dirname(__DIR__, 4) . '/vendor/autoload.php';
 
@@ -61,6 +62,9 @@ while (true) {
 
     $frame = Codec::encodeResponse(respond($message))->match(ok: static fn (string $frame): string => $frame, err: $fail);
     $output->write($frame)->match(ok: static fn (): null => null, err: $fail);
+    if ($message->target === '/quit') {
+        exit(0);
+    }
 }
 
 function respond(RequestFrame $request): ResponseFrame
@@ -72,6 +76,7 @@ function respond(RequestFrame $request): ResponseFrame
         '/hello' => new ResponseFrame(200, [['content-type', 'text/plain; charset=utf-8']], 'Hello, World!'),
         '/echo' => new ResponseFrame(200, [['x-method', $request->method]], $request->body),
         '/pid' => new ResponseFrame(200, [], (string) getmypid()),
+        '/quit' => new ResponseFrame(200, [], 'bye'),
         '/crash' => crash(),
         '/sleep' => sleepFor(max(0, (int) ($query['ms'] ?? 0))),
         '/grow' => grow(max(0, (int) ($query['mb'] ?? 0))),

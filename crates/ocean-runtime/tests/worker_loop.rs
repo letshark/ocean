@@ -1,7 +1,8 @@
 //! The PHP worker loop (`Ocean\Worker\Loop`) under the real runtime, with
 //! `tests/fixtures/app-worker.php`: stray output goes to the log instead of
 //! breaking frames, an application failure costs one request, not the
-//! worker, and an idle worker outlives PHP's socket read timeout. Needs `php` on the PATH and the Composer autoloader at the
+//! worker, an idle worker outlives PHP's socket read timeout, and a PHP
+//! fatal error is logged as an error. Needs `php` on the PATH and the Composer autoloader at the
 //! repository root.
 
 mod common;
@@ -115,4 +116,31 @@ async fn an_idle_worker_outlives_its_read_timeout() {
     assert!(success, "{log}");
     assert!(!logged(&log, "worker ended"), "{log}");
     assert!(!logged(&log, "worker replaced"), "{log}");
+}
+
+/// A fatal error ends the worker; PHP's message about it is an error in the
+/// log, not a warning, and the request gets 502.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fatal_error_is_logged_as_an_error() {
+    let runtime = Runtime::start("app-worker.php", &["--threads=1", "--workers=1"]).await;
+    let mut stream = runtime.connect().await;
+    assert_eq!(get(&mut stream, "/fatal").await.status, 502);
+    assert_eq!(get(&mut stream, "/hello").await.status, 200);
+
+    runtime.signal("TERM");
+    let (success, log) = runtime.wait().await;
+    assert!(success, "{log}");
+    let fatal: Vec<_> = events(&log)
+        .into_iter()
+        .filter(|event| {
+            event["target"] == "php"
+                && event["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("Fatal error: Allowed memory size"))
+        })
+        .collect();
+    assert!(!fatal.is_empty(), "{log}");
+    for event in &fatal {
+        assert_eq!(event["level"], "ERROR", "{log}");
+    }
 }

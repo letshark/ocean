@@ -76,6 +76,9 @@ const MAX_STDERR_LINE: u64 = 16 * 1024;
 /// How `Ocean\Worker\Loop` starts the lines it writes to stderr.
 const LOOP_PREFIX: &str = "ocean-worker: ";
 
+/// How PHP starts the messages of the errors that end a script.
+const FATAL_PREFIXES: [&str; 2] = ["Fatal error: ", "Parse error: "];
+
 /// How long a worker's last stderr lines may take to arrive after it ended.
 /// A process it started that keeps stderr open must not hold the pool up.
 const STDERR_GRACE: Duration = Duration::from_millis(500);
@@ -226,8 +229,8 @@ struct Worker {
     /// of stream.
     input: OwnedWriteHalf,
     output: BufReader<OwnedReadHalf>,
-    /// Set by the watcher once the process has ended.
-    dead: Arc<AtomicBool>,
+    /// Shared with the watcher.
+    state: Arc<WorkerState>,
     /// Completes when the watcher has seen the process end.
     exited: oneshot::Receiver<()>,
     /// Dropping it makes the watcher kill the process.
@@ -302,7 +305,7 @@ impl Worker {
         }
         info!(worker = pid, "worker started");
 
-        let dead = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(WorkerState::default());
         let (kill, killed) = oneshot::channel();
         let (exit_sender, exited) = oneshot::channel();
         pool.admitted.fetch_add(1, Ordering::AcqRel);
@@ -311,7 +314,7 @@ impl Worker {
             child,
             pid,
             stderr,
-            Arc::clone(&dead),
+            Arc::clone(&state),
             killed,
             exit_sender,
         ));
@@ -319,14 +322,14 @@ impl Worker {
             pid,
             input,
             output,
-            dead,
+            state,
             exited,
             kill,
         })
     }
 
     fn is_dead(&self) -> bool {
-        self.dead.load(Ordering::Acquire)
+        self.state.dead.load(Ordering::Acquire)
     }
 
     async fn send(&mut self, frame_bytes: &[u8]) -> io::Result<()> {
@@ -352,8 +355,10 @@ impl Worker {
             mut input,
             mut exited,
             kill,
+            state,
             ..
         } = self;
+        state.asked_to_stop.store(true, Ordering::Release);
         // A worker that already died makes the write fail; it is still
         // waited for below.
         let _ = tokio::time::timeout(
@@ -375,10 +380,9 @@ fn left_request_unread(error: &PoolError) -> bool {
     matches!(error, PoolError::Io(error) if error.kind() == io::ErrorKind::ConnectionReset)
 }
 
-/// Logs each line of a worker's stderr: as an error when `Ocean\Worker\Loop`
-/// wrote it (an uncaught exception, a response it could not send), which it
-/// marks with [`LOOP_PREFIX`]; as a warning otherwise, since a worker that
-/// behaves writes nothing there.
+/// Logs each line of a worker's stderr: as an error when it is one (see
+/// [`is_error_line`]); as a warning otherwise, since a worker that behaves
+/// writes nothing there.
 async fn forward_stderr(pid: u32, stderr: ChildStderr) {
     let mut reader = BufReader::new(stderr);
     let mut line = Vec::new();
@@ -394,12 +398,29 @@ async fn forward_stderr(pid: u32, stderr: ChildStderr) {
         }
         let text = String::from_utf8_lossy(&line);
         let text = text.trim_end();
-        if text.starts_with(LOOP_PREFIX) {
+        if text.is_empty() {
+            continue;
+        }
+        if is_error_line(text) {
             error!(target: "php", worker = pid, "{text}");
-        } else if !text.is_empty() {
+        } else {
             warn!(target: "php", worker = pid, "{text}");
         }
     }
+}
+
+/// Whether a line from a worker's stderr is an error: one the loop marked
+/// with [`LOOP_PREFIX`], or one of PHP's fatal errors, which end the
+/// worker. PHP writes those as `PHP Fatal error:` when it logs to stderr
+/// and as `Fatal error:` when it displays them.
+fn is_error_line(text: &str) -> bool {
+    text.starts_with(LOOP_PREFIX)
+        || FATAL_PREFIXES.iter().any(|prefix| {
+            text.starts_with(prefix)
+                || text
+                    .strip_prefix("PHP ")
+                    .is_some_and(|rest| rest.starts_with(prefix))
+        })
 }
 
 /// Waits for a worker's stderr to be logged to its end, up to
@@ -410,8 +431,8 @@ async fn finish_stderr(stderr: Option<JoinHandle<()>>) {
     }
 }
 
-/// Logs how a worker ended, unless it exited with 0 while the pool stops
-/// (after its stop frame). Outside a stop, a clean exit is still news: the
+/// Logs how a worker ended, unless it exited with 0 after the runtime
+/// asked it to stop (`stopping`). Otherwise a clean exit is still news: the
 /// worker left on its own and is replaced.
 fn log_end(pid: u32, status: io::Result<std::process::ExitStatus>, stopping: bool) {
     match status {
@@ -421,25 +442,35 @@ fn log_end(pid: u32, status: io::Result<std::process::ExitStatus>, stopping: boo
     }
 }
 
+/// What a worker and its watcher both know.
+#[derive(Default)]
+struct WorkerState {
+    /// Set by the watcher once the process has ended.
+    dead: AtomicBool,
+    /// Set when the runtime sends the stop frame, so the watcher knows the
+    /// exit was asked for.
+    asked_to_stop: AtomicBool,
+}
+
 /// Owns a worker process until it ends, then replaces it.
 async fn watch(
     pool: Weak<Pool>,
     mut child: Child,
     pid: u32,
     stderr: Option<JoinHandle<()>>,
-    dead: Arc<AtomicBool>,
+    state: Arc<WorkerState>,
     killed: oneshot::Receiver<()>,
     exited: oneshot::Sender<()>,
 ) {
     // How it ended; `None` if it was killed.
     let ended = tokio::select! {
         status = child.wait() => {
-            dead.store(true, Ordering::Release);
+            state.dead.store(true, Ordering::Release);
             Some(status)
         }
         // The Worker was dropped (failed request, timeout, stop timeout).
         _ = killed => {
-            dead.store(true, Ordering::Release);
+            state.dead.store(true, Ordering::Release);
             // A worker that failed a request may have ended already.
             if let Ok(Some(status)) = child.try_wait() {
                 Some(Ok(status))
@@ -455,7 +486,10 @@ async fn watch(
     finish_stderr(stderr).await;
     let pool = pool.upgrade();
     if let Some(status) = ended {
-        let stopping = pool.as_ref().is_none_or(|pool| pool.available.is_closed());
+        // Stopped by the runtime: for the memory limit, or because the
+        // pool shuts down.
+        let stopping = state.asked_to_stop.load(Ordering::Acquire)
+            || pool.as_ref().is_none_or(|pool| pool.available.is_closed());
         log_end(pid, status, stopping);
     } else {
         warn!(worker = pid, "worker killed");
@@ -776,6 +810,29 @@ impl<F: Future<Output: Send> + Send + 'static> Drop for CompleteOnDrop<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_loop_lines_and_php_fatal_errors_are_errors() {
+        for line in [
+            "ocean-worker: uncaught RuntimeException: boom",
+            "Fatal error: Allowed memory size of 134217728 bytes exhausted",
+            "PHP Fatal error:  Uncaught Error: Call to undefined function f()",
+            "Parse error: syntax error, unexpected end of file",
+            "PHP Parse error:  syntax error, unexpected end of file",
+        ] {
+            assert!(is_error_line(line), "{line}");
+        }
+        for line in [
+            "Warning: Undefined variable $x",
+            "PHP Warning:  Undefined variable $x",
+            "Deprecated: a deprecated call",
+            "stray output from the application",
+            "the word Fatal error: in the middle",
+            "PHP Fatal",
+        ] {
+            assert!(!is_error_line(line), "{line}");
+        }
+    }
 
     #[test]
     fn only_a_reset_means_the_request_was_left_unread() {

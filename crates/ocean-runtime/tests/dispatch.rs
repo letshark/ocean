@@ -9,7 +9,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{Artifact, BIN, Runtime, alive, events, find, get, logged, send_body};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 async fn start(extra: &[&str]) -> Runtime {
@@ -48,7 +48,7 @@ async fn requests_reach_php_and_answers_come_back() {
     assert_eq!(get(&mut stream, "/healthz").await.status, 200);
     assert_eq!(get(&mut stream, "/readyz").await.status, 200);
 
-    // PHP answers unknown paths itself.
+    // An unknown path.
     assert_eq!(get(&mut stream, "/nope").await.status, 404);
 
     // 1 MiB of every byte value each way, on the same connection.
@@ -217,12 +217,37 @@ async fn a_shutdown_finishes_requests_then_stops_the_workers() {
     assert!(!alive(pid), "worker {pid} survived the runtime");
 }
 
+/// Reads the runtime's log until an event with this message, within 10 s,
+/// and returns the lines read, that one included.
+async fn read_log_until(runtime: &mut Runtime, message: &str) -> String {
+    let mut read = String::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut line = String::new();
+            let count = runtime
+                .stderr
+                .read_line(&mut line)
+                .await
+                .expect("stderr is readable");
+            assert_ne!(count, 0, "the runtime exited before {message:?}: {read}");
+            read.push_str(&line);
+            let event: Option<serde_json::Value> = serde_json::from_str(&line).ok();
+            if event.is_some_and(|event| event["message"] == message) {
+                return;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {message:?} within 10 s: {read}"));
+    read
+}
+
 /// A worker that exits with 0 while the runtime serves left on its own:
 /// that is logged with its status, then it is replaced. (A worker stopped
 /// by the runtime also exits with 0, and that is not news.)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_that_exits_on_its_own_is_logged_and_replaced() {
-    let runtime = start(&["--workers=1"]).await;
+    let mut runtime = start(&["--workers=1"]).await;
     let mut stream = runtime.connect().await;
     let pid: u64 = get(&mut stream, "/pid")
         .await
@@ -230,10 +255,15 @@ async fn a_worker_that_exits_on_its_own_is_logged_and_replaced() {
         .parse()
         .expect("a pid");
     assert_eq!(get(&mut stream, "/quit").await.text(), "bye");
+    // A request sent before the runtime sees the exit could still reach
+    // the quitting worker, which the runtime then kills and logs as
+    // killed: wait for the replacement first.
+    let until_replaced = read_log_until(&mut runtime, "worker replaced").await;
     assert_eq!(get(&mut stream, "/hello").await.status, 200);
 
     runtime.signal("TERM");
-    let (success, log) = runtime.wait().await;
+    let (success, rest) = runtime.wait().await;
+    let log = until_replaced + &rest;
     assert!(success, "{log}");
     let ended = find(&log, "worker ended");
     assert_eq!(ended.len(), 1, "only the worker that quit:\n{log}");
@@ -243,6 +273,31 @@ async fn a_worker_that_exits_on_its_own_is_logged_and_replaced() {
     let replaced = find(&log, "worker replaced");
     assert_eq!(replaced.len(), 1, "{log}");
     assert_eq!(replaced[0]["worker"], pid, "{log}");
+}
+
+/// A worker over the memory limit is stopped by the runtime after its
+/// request. That is one warning, the limit's; its clean exit is not a
+/// second one, since the runtime asked for it.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_over_the_memory_limit_is_retired_with_one_warning() {
+    let runtime = start(&["--workers=1", "--max-worker-rss=64"]).await;
+    let mut stream = runtime.connect().await;
+    assert_eq!(get(&mut stream, "/grow?mb=80").await.status, 200);
+    assert_eq!(get(&mut stream, "/hello").await.status, 200);
+
+    runtime.signal("TERM");
+    let (success, log) = runtime.wait().await;
+    assert!(success, "{log}");
+    let over = find(&log, "worker above the memory limit; replacing it");
+    assert_eq!(over.len(), 1, "{log}");
+    assert_eq!(find(&log, "worker replaced").len(), 1, "{log}");
+    assert!(!logged(&log, "worker ended"), "{log}");
+    let warnings = events(&log)
+        .into_iter()
+        .filter(|event| event["level"] != "INFO")
+        .count();
+    assert_eq!(warnings, 1, "{log}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

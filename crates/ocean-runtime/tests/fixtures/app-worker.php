@@ -6,7 +6,8 @@ declare(strict_types=1);
 // boot, then Ocean\Worker\Loop with a request handler. Used by
 // crates/ocean-runtime/tests/worker_loop.rs. Routes: /hello, /pid, /noisy
 // (prints to stdout and triggers a warning, then answers), /throw (throws),
-// /bad-status (answers with status 42, which cannot be encoded).
+// /bad-status (answers with status 42, which cannot be encoded), /fatal
+// (exhausts its memory limit, a fatal error that ends the worker).
 
 require \dirname(__DIR__, 4) . '/vendor/autoload.php';
 
@@ -27,6 +28,7 @@ $handler = new readonly class implements RequestHandler {
             '/noisy' => $this->noisy(),
             '/throw' => throw new \RuntimeException('boom from the application'),
             '/bad-status' => new ResponseFrame(42, [], 'no'),
+            '/fatal' => $this->exhaustMemory(),
             default => new ResponseFrame(404, [], 'Not Found'),
         };
     }
@@ -37,6 +39,14 @@ $handler = new readonly class implements RequestHandler {
         trigger_error('a warning from the application', \E_USER_WARNING);
 
         return new ResponseFrame(200, [], 'still fine');
+    }
+
+    /** A fatal error, which no handler catches: the worker ends. */
+    private function exhaustMemory(): ResponseFrame
+    {
+        ini_set('memory_limit', '8M');
+
+        return new ResponseFrame(200, [], str_repeat('x', 16 * 1024 * 1024));
     }
 };
 

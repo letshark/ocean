@@ -6,7 +6,8 @@
 //!   each text segment is equal byte for byte (not percent-decoded), and
 //!   each parameter segment holds its kind once percent-decoded: `int`,
 //!   digits, optionally after `-`, that fit 64 bits; `string`, UTF-8 text
-//!   that is not empty and has no NUL. A malformed `%` escape matches no
+//!   that is not empty and has no control character (C0 or DEL). A
+//!   malformed `%` escape matches no
 //!   parameter. A trailing `/` is a segment of its own, empty, so
 //!   `/orders/` does not match `/orders`.
 //! - When several routes match, the most specific wins: comparing the
@@ -207,11 +208,14 @@ fn percent_decode(text: &str) -> Option<Vec<u8>> {
 }
 
 /// What a `string` parameter may hold once decoded: UTF-8 text, not empty,
-/// without NUL. PHP code puts parameters in file names, SQL and HTML, where
-/// invalid UTF-8 and NUL bytes cause trouble; such a request matches no
-/// route. A decoded `/` (`%2F`) is allowed: it is text.
+/// without control characters (C0 and DEL). PHP code puts parameters in
+/// file names, SQL, HTML and log lines, where invalid UTF-8, NUL and line
+/// breaks cause trouble; such a request matches no route. A decoded `/`
+/// (`%2F`) is allowed: it is text.
 fn is_text(value: &[u8]) -> bool {
-    !value.is_empty() && !value.contains(&0) && std::str::from_utf8(value).is_ok()
+    !value.is_empty()
+        && !value.iter().any(|byte| *byte < 0x20 || *byte == 0x7f)
+        && std::str::from_utf8(value).is_ok()
 }
 
 /// Digits, optionally after `-`, that fit an `i64`; `+` and spaces are
@@ -310,14 +314,15 @@ mod tests {
             get("/orders/-9223372036854775808"),
             route(2, vec![int(i64::MIN)])
         );
-        // A string parameter is UTF-8 text without NUL; a decoded `/` is
-        // text.
+        // A string parameter is UTF-8 text without control characters; a
+        // decoded `/` or space is text.
         assert_eq!(
             get("/orders/1/lines/a%2Fb%20%C3%A9"),
             route(3, vec![int(1), text("a/b é")])
         );
         for line in [
-            "%00", "a%00b", "%FF", "%C3", "%+5", "%+F", "ab%+1cd", "%-5", "%2",
+            "%00", "a%00b", "%01", "%0A", "a%0Db", "%1F", "%7F", "%FF", "%C3", "%+5", "%+F",
+            "ab%+1cd", "%-5", "%2",
         ] {
             let path = format!("/orders/1/lines/{line}");
             assert_eq!(router.find(&Method::GET, &path), Found::NotFound, "{line}");

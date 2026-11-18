@@ -287,16 +287,26 @@ fn routes(field: Option<Value>) -> Result<Vec<Route>, String> {
             let Value::Object(mut fields) = entry else {
                 return Err(format!("route {index} is not an object"));
             };
-            let mut take =
-                |name| string(&mut fields, name).map_err(|e| format!("route {index}: {e}"));
-            let (method, path, action) = (take("method")?, take("path")?, take("action")?);
+            let method = string(&mut fields, "method");
+            let path = string(&mut fields, "path");
+            let action = string(&mut fields, "action");
+            // Named by method and path whenever both read: once sea build
+            // writes the table from attributes, the index is not something
+            // a person wrote.
+            let route = match (&method, &path) {
+                (Ok(method), Ok(path)) => format!("route {index} ({method} {path})"),
+                _ => format!("route {index}"),
+            };
+            let in_route = |reason: String| format!("{route}: {reason}");
+            let (method, path, action) = (
+                method.map_err(in_route)?,
+                path.map_err(in_route)?,
+                action.map_err(in_route)?,
+            );
             if let Some(name) = fields.keys().next() {
-                return Err(format!("route {index}: unknown field {name:?}"));
+                return Err(in_route(format!("unknown field {name:?}")));
             }
-            // Named by method and path too: once sea build writes the table
-            // from attributes, the index is not something a person wrote.
-            Route::new(&method, &path, &action)
-                .map_err(|reason| format!("route {index} ({method} {path}): {reason}"))
+            Route::new(&method, &path, &action).map_err(in_route)
         })
         .collect()
 }
@@ -312,7 +322,7 @@ fn check_build(build: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "the build id \"{build}\" is not 1 to 64 letters, digits, \".\", \"_\" or \"-\""
+            "the build id \"{build}\" is not 1 to 64 ASCII letters, digits, \".\", \"_\" or \"-\""
         ))
     }
 }
@@ -539,7 +549,7 @@ mod tests {
             ),
             (
                 format!(r#"{{{versions}, "build": "a b", "worker": "worker.php", "routes": []}}"#),
-                "the build id \"a b\" is not 1 to 64 letters, digits",
+                "the build id \"a b\" is not 1 to 64 ASCII letters, digits",
             ),
             (
                 format!(r#"{{{versions}, "build": "", "worker": "worker.php", "routes": []}}"#),
@@ -579,7 +589,7 @@ mod tests {
                 format!(
                     r#"{{{current}, "worker": "worker.php", "routes": [{{"method": "GET", "path": "/", "action": "A", "name": "home"}}]}}"#
                 ),
-                "route 0: unknown field \"name\"",
+                "route 0 (GET /): unknown field \"name\"",
             ),
             (
                 format!(

@@ -155,6 +155,7 @@ async fn start_pool(artifact: &Artifact, workers: &WorkerConfig) -> Option<Arc<P
             info!(
                 workers = workers.count.get(),
                 artifact = %artifact.dir().display(),
+                build = %artifact.manifest().build,
                 %script,
                 routes = artifact.manifest().routes.len(),
                 "PHP workers ready"

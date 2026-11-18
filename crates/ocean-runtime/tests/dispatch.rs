@@ -32,6 +32,7 @@ async fn requests_reach_php_and_answers_come_back() {
     // The script is the artifact's.
     let artifact = runtime.artifact.dir.display().to_string();
     assert_eq!(ready[0]["artifact"], artifact, "{startup}");
+    assert_eq!(ready[0]["build"], "test", "{startup}");
     assert_eq!(
         ready[0]["script"],
         format!("{artifact}/worker.php"),

@@ -188,7 +188,8 @@ impl fmt::Display for BootError {
             Self::UnexpectedResponse => f.write_str("it sent a response before reporting ready"),
             Self::OtherBuild { expected, found } => write!(
                 f,
-                "it loaded build {}, the runtime serves build {}",
+                "it loaded build {}, the runtime serves build {}; the artifact changed \
+                 under the runtime: restart it to serve the new build",
                 String::from_utf8_lossy(found),
                 String::from_utf8_lossy(expected)
             ),
@@ -894,7 +895,8 @@ mod tests {
                 found: Bytes::from_static(b"b1"),
             })
             .to_string(),
-            "PHP worker did not boot: it loaded build b1, the runtime serves build b2"
+            "PHP worker did not boot: it loaded build b1, the runtime serves build b2; the \
+             artifact changed under the runtime: restart it to serve the new build"
         );
         assert_eq!(
             PoolError::OtherRequest {

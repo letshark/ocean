@@ -179,7 +179,8 @@ async fn a_worker_of_another_build_fails_the_start() {
     assert_eq!(failure.len(), 1, "{stderr}");
     assert_eq!(
         failure[0]["error"],
-        "PHP worker did not boot: it loaded build other, the runtime serves build test",
+        "PHP worker did not boot: it loaded build other, the runtime serves build test; the \
+         artifact changed under the runtime: restart it to serve the new build",
         "{stderr}"
     );
     assert!(!logged(&stderr, "listening"), "{stderr}");

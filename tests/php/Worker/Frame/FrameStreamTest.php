@@ -75,11 +75,11 @@ final class FrameStreamTest extends TestCase
         $stream = new FrameStream($resource);
         $large = str_repeat("\x00\xab", 512 * 1024);
 
-        self::valueOf($stream->write(Codec::readyFrame()));
+        self::valueOf($stream->write(Codec::readyFrame('b1')));
         self::valueOf($stream->write(pack('N', \strlen($large)) . $large));
         rewind($resource);
 
-        self::assertSame("\x03\x00\x01", self::valueOf($stream->read()));
+        self::assertSame("\x03\x00\x02\x00\x00\x00\x02b1", self::valueOf($stream->read()));
         self::assertSame($large, self::valueOf($stream->read()));
         self::assertNull(self::valueOf($stream->read()));
     }
@@ -92,7 +92,7 @@ final class FrameStreamTest extends TestCase
         self::assertIsResource($readOnly);
 
         try {
-            self::assertSame(FrameError::WriteFailed, self::errorOf((new FrameStream($readOnly))->write(Codec::readyFrame())));
+            self::assertSame(FrameError::WriteFailed, self::errorOf((new FrameStream($readOnly))->write(Codec::readyFrame('b1'))));
         } finally {
             fclose($readOnly);
             unlink($path);

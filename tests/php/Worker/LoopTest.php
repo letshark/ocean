@@ -23,7 +23,7 @@ final class LoopTest extends TestCase
     public function testSendsReadyThenAnswersEachRequestUntilTheStopFrame(): void
     {
         $run = self::runLoop(
-            self::request('GET', '/a') . self::request('POST', '/b', 'body') . self::STOP . self::request('GET', '/never'),
+            self::request(1, 'GET', '/a') . self::request(2, 'POST', '/b', 'body') . self::STOP . self::request(3, 'GET', '/never'),
             self::handler(static fn (RequestFrame $request): ResponseFrame => new ResponseFrame(
                 200,
                 [['x-target', $request->target]],
@@ -32,17 +32,18 @@ final class LoopTest extends TestCase
         );
 
         self::assertTrue($run['result']->isOk());
-        self::assertSame(Codec::readyFrame(), self::frame($run, 0));
+        self::assertSame(Codec::readyFrame('b1'), self::frame($run, 0));
         self::assertSame(
             [[200, [['x-target', '/a']], 'GET '], [200, [['x-target', '/b']], 'POST body']],
             array_map(self::decodeResponse(...), \array_slice($run['frames'], 1)),
         );
+        self::assertSame([1, 2], array_map(self::responseId(...), \array_slice($run['frames'], 1)), 'each response carries its request id');
         self::assertSame('', $run['log']);
     }
 
     public function testEndsCleanlyWhenTheInputEnds(): void
     {
-        $run = self::runLoop(self::request('GET', '/only'), self::handler(static fn (): ResponseFrame => new ResponseFrame(204, [], '')));
+        $run = self::runLoop(self::request(1, 'GET', '/only'), self::handler(static fn (): ResponseFrame => new ResponseFrame(204, [], '')));
 
         self::assertTrue($run['result']->isOk());
         self::assertCount(2, $run['frames']);
@@ -52,7 +53,7 @@ final class LoopTest extends TestCase
     public function testAnExceptionCostsOneRequestNotTheWorker(): void
     {
         $run = self::runLoop(
-            self::request('GET', '/throw') . self::request('GET', '/fine') . self::STOP,
+            self::request(5, 'GET', '/throw') . self::request(6, 'GET', '/fine') . self::STOP,
             self::handler(static fn (RequestFrame $request): ResponseFrame => $request->target === '/throw'
                 ? throw new \RuntimeException('boom')
                 : new ResponseFrame(200, [], 'fine')),
@@ -63,6 +64,7 @@ final class LoopTest extends TestCase
             [500, [['content-type', 'text/plain; charset=utf-8']], "Internal Server Error\n"],
             self::decodeResponse(self::frame($run, 1)),
         );
+        self::assertSame(5, self::responseId(self::frame($run, 1)), 'the 500 answers the request that failed');
         self::assertSame([200, [], 'fine'], self::decodeResponse(self::frame($run, 2)));
         self::assertStringContainsString('ocean-worker: uncaught RuntimeException: boom in ', $run['log']);
         self::assertStringContainsString('answering GET /throw with 500', $run['log']);
@@ -71,12 +73,13 @@ final class LoopTest extends TestCase
     public function testAResponseThatCannotBeSentBecomesA500(): void
     {
         $run = self::runLoop(
-            self::request('GET', '/bad') . self::STOP,
+            self::request(9, 'GET', '/bad') . self::STOP,
             self::handler(static fn (): ResponseFrame => new ResponseFrame(42, [], 'no')),
         );
 
         self::assertTrue($run['result']->isOk());
         self::assertSame(500, self::decodeResponse(self::frame($run, 1))[0]);
+        self::assertSame(9, self::responseId(self::frame($run, 1)));
         self::assertStringContainsString('the response to GET /bad cannot be sent (InvalidStatus)', $run['log']);
     }
 
@@ -100,7 +103,7 @@ final class LoopTest extends TestCase
         $called = false;
 
         try {
-            $loop = new Loop(new FrameStream(self::memory(self::request('GET', '/'))), new FrameStream($readOnly), self::memory(''));
+            $loop = new Loop(new FrameStream(self::memory(self::request(1, 'GET', '/'))), new FrameStream($readOnly), self::memory(''), 'b1');
             $result = $loop->run(self::handler(static function () use (&$called): ResponseFrame {
                 $called = true;
 
@@ -124,7 +127,7 @@ final class LoopTest extends TestCase
     {
         $output = self::memory('');
         $log = self::memory('');
-        $result = (new Loop(new FrameStream(self::memory($input)), new FrameStream($output), $log))->run($handler);
+        $result = (new Loop(new FrameStream(self::memory($input)), new FrameStream($output), $log, 'b1'))->run($handler);
 
         rewind($output);
         $written = stream_get_contents($output);
@@ -166,10 +169,14 @@ final class LoopTest extends TestCase
         };
     }
 
-    /** A request frame, length prefix included, as the runtime sends it. */
-    private static function request(string $method, string $target, string $body = ''): string
+    /**
+     * A request frame for route 0 without parameters, length prefix
+     * included, as the runtime sends it.
+     */
+    private static function request(int $id, string $method, string $target, string $body = ''): string
     {
         $payload = "\x01"
+            . pack('JNn', $id, 0, 0)
             . pack('N', \strlen($method)) . $method
             . pack('N', \strlen($target)) . $target
             . pack('N', 0)
@@ -186,7 +193,7 @@ final class LoopTest extends TestCase
     private static function decodeResponse(string $frame): array
     {
         self::assertSame("\x02", $frame[4], 'a response frame');
-        $offset = 5;
+        $offset = 5 + 8;
         $status = (\ord($frame[$offset]) << 8) | \ord($frame[$offset + 1]);
         $offset += 2;
         $count = Codec::u32At($frame, $offset);
@@ -206,6 +213,12 @@ final class LoopTest extends TestCase
         self::assertSame(\strlen($frame), $offset, 'nothing after the body');
 
         return [$status, $headers, $body];
+    }
+
+    /** The request id a response frame carries. */
+    private static function responseId(string $frame): int
+    {
+        return (Codec::u32At($frame, 5) << 32) | Codec::u32At($frame, 9);
     }
 
     /**

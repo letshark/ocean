@@ -50,4 +50,5 @@ $handler = new readonly class implements RequestHandler {
     }
 };
 
-exit(Loop::onStdio()->run($handler)->isOk() ? 0 : 1);
+// $build is set by the artifact's worker script that requires this file.
+exit(Loop::onStdio($build ?? 'test')->run($handler)->isOk() ? 0 : 1);

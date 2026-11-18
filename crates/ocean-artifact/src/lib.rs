@@ -38,6 +38,10 @@ pub const MANIFEST_FILE: &str = "manifest.json";
 /// [`write`] stamps the current ones and [`Artifact::load`] checks them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
+    /// Identifies this build: 1 to 64 letters, digits, `.`, `_` or `-`.
+    /// The generated PHP holds it too, and a worker that loaded another
+    /// build is refused (ADR-0015).
+    pub build: String,
     /// The PHP script each worker runs: a path inside the artifact
     /// directory, with `/` between names on every platform.
     pub worker: String,
@@ -168,12 +172,14 @@ impl Artifact {
         if built_by != OCEAN_VERSION {
             return Err(Error::Version { dir, built_by });
         }
+        let build = string(&mut fields, "build").map_err(invalid)?;
         let worker = string(&mut fields, "worker").map_err(invalid)?;
         let routes = routes(fields.remove("routes")).map_err(invalid)?;
         if let Some(name) = fields.keys().next() {
             return Err(invalid(format!("unknown field {name:?}")));
         }
 
+        check_build(&build).map_err(invalid)?;
         let worker_script = inside(&dir, &worker).map_err(invalid)?;
         route::check_table(&routes).map_err(invalid)?;
         if !worker_script.is_file() {
@@ -181,7 +187,11 @@ impl Artifact {
         }
         Ok(Self {
             dir,
-            manifest: Manifest { worker, routes },
+            manifest: Manifest {
+                build,
+                worker,
+                routes,
+            },
             worker_script,
         })
     }
@@ -220,6 +230,7 @@ impl Artifact {
 pub fn write(dir: &Path, manifest: &Manifest) -> Result<(), Error> {
     let path = dir.join(MANIFEST_FILE);
     let invalid = |reason: String| Error::Invalid(path.clone(), reason);
+    check_build(&manifest.build).map_err(invalid)?;
     inside(dir, &manifest.worker).map_err(invalid)?;
     route::check_table(&manifest.routes).map_err(invalid)?;
     let routes: Vec<Value> = manifest
@@ -236,6 +247,7 @@ pub fn write(dir: &Path, manifest: &Manifest) -> Result<(), Error> {
     // Keys in alphabetical order, which is also how serde_json sorts them,
     // so the file reads the same with or without its preserve_order.
     let mut text = serde_json::to_string_pretty(&json!({
+        "build": manifest.build,
         "format": FORMAT,
         "ocean": OCEAN_VERSION,
         "routes": routes,
@@ -281,9 +293,28 @@ fn routes(field: Option<Value>) -> Result<Vec<Route>, String> {
             if let Some(name) = fields.keys().next() {
                 return Err(format!("route {index}: unknown field {name:?}"));
             }
-            Route::new(&method, &path, &action).map_err(|reason| format!("route {index}: {reason}"))
+            // Named by method and path too: once sea build writes the table
+            // from attributes, the index is not something a person wrote.
+            Route::new(&method, &path, &action)
+                .map_err(|reason| format!("route {index} ({method} {path}): {reason}"))
         })
         .collect()
+}
+
+/// A build id: 1 to 64 letters, digits, `.`, `_` or `-`, so it reads the
+/// same in JSON, PHP and a log line.
+fn check_build(build: &str) -> Result<(), String> {
+    let fits = (1..=64).contains(&build.len())
+        && build
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte));
+    if fits {
+        Ok(())
+    } else {
+        Err(format!(
+            "the build id \"{build}\" is not 1 to 64 letters, digits, \".\", \"_\" or \"-\""
+        ))
+    }
 }
 
 /// Takes the string field `name` out of `fields`.
@@ -311,7 +342,7 @@ fn inside(dir: &Path, relative: &str) -> Result<PathBuf, String> {
             .all(|name| !name.is_empty() && *name != "." && *name != "..");
     if !portable {
         return Err(format!(
-            "the worker {relative:?} is not a path inside the artifact with / between names"
+            "the worker \"{relative}\" is not a path inside the artifact with / between names"
         ));
     }
     let mut path = dir.to_path_buf();
@@ -368,6 +399,7 @@ mod tests {
     /// A manifest without routes.
     fn worker(path: &str) -> Manifest {
         Manifest {
+            build: "test".to_owned(),
             worker: path.to_owned(),
             routes: Vec::new(),
         }
@@ -378,6 +410,7 @@ mod tests {
         let dir = TempDir::new();
         dir.file("php/worker.php");
         let manifest = Manifest {
+            build: "2026.11-b_1".to_owned(),
             worker: "php/worker.php".to_owned(),
             routes: vec![
                 Route::new("GET", "/orders/{id:int}", "App\\Orders\\ShowOrder").expect("valid"),
@@ -392,6 +425,7 @@ mod tests {
             text,
             format!(
                 r#"{{
+  "build": "2026.11-b_1",
   "format": 1,
   "ocean": "{OCEAN_VERSION}",
   "routes": [
@@ -479,7 +513,8 @@ mod tests {
     fn a_malformed_manifest_names_what_is_wrong() {
         let dir = TempDir::new();
         dir.file("worker.php");
-        let current = format!(r#""format": 1, "ocean": "{OCEAN_VERSION}""#);
+        let versions = format!(r#""format": 1, "ocean": "{OCEAN_VERSION}""#);
+        let current = format!(r#"{versions}, "build": "b1""#);
         for (text, reason) in [
             ("{\"format\": 1,".to_owned(), "EOF while parsing"),
             ("[1]".to_owned(), "not a JSON object"),
@@ -496,6 +531,26 @@ mod tests {
             (
                 r#"{"format": 1, "ocean": 5}"#.to_owned(),
                 "the \"ocean\" field is not a string",
+            ),
+            (format!("{{{versions}}}"), "no \"build\" field"),
+            (
+                format!(r#"{{{versions}, "build": 1}}"#),
+                "the \"build\" field is not a string",
+            ),
+            (
+                format!(r#"{{{versions}, "build": "a b", "worker": "worker.php", "routes": []}}"#),
+                "the build id \"a b\" is not 1 to 64 letters, digits",
+            ),
+            (
+                format!(r#"{{{versions}, "build": "", "worker": "worker.php", "routes": []}}"#),
+                "the build id \"\" is not",
+            ),
+            (
+                format!(
+                    r#"{{{versions}, "build": "{}", "worker": "worker.php", "routes": []}}"#,
+                    "x".repeat(65)
+                ),
+                "is not 1 to 64",
             ),
             (format!("{{{current}}}"), "no \"worker\" field"),
             (
@@ -530,7 +585,7 @@ mod tests {
                 format!(
                     r#"{{{current}, "worker": "worker.php", "routes": [{{"method": "GET", "path": "/", "action": "A"}}, {{"method": "GET", "path": "x", "action": "A"}}]}}"#
                 ),
-                "route 1: the path \"x\" does not start with /",
+                "route 1 (GET x): the path \"x\" does not start with /",
             ),
             (
                 format!(
@@ -579,7 +634,7 @@ mod tests {
             );
 
             dir.manifest(
-                &json!({ "format": 1, "ocean": OCEAN_VERSION, "worker": worker, "routes": [] })
+                &json!({ "format": 1, "ocean": OCEAN_VERSION, "build": "b1", "worker": worker, "routes": [] })
                     .to_string(),
             );
             let loaded = error(&dir);
@@ -629,8 +684,8 @@ mod tests {
         let dir = TempDir::new();
         let route = |path| Route::new("GET", path, "A").expect("valid");
         let manifest = Manifest {
-            worker: "worker.php".to_owned(),
             routes: vec![route("/{a:int}"), route("/{b:int}")],
+            ..worker("worker.php")
         };
         let error = write(&dir.0, &manifest).expect_err("refused").to_string();
         assert!(error.contains("answers the same requests"), "{error}");

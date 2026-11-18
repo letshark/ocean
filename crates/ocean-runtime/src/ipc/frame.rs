@@ -10,10 +10,15 @@
 //!
 //! | Kind | Direction | Fields |
 //! | --- | --- | --- |
-//! | 1 request | runtime to worker | method, target, header count (`u32`), name/value pairs, body |
-//! | 2 response | worker to runtime | status (`u16`), header count (`u32`), name/value pairs, body |
-//! | 3 ready | worker to runtime | protocol version (`u16`); sent once, after the worker booted |
+//! | 1 request | runtime to worker | request id (`u64`), route id (`u32`), parameter count (`u16`), parameters, method, target, header count (`u32`), name/value pairs, body |
+//! | 2 response | worker to runtime | request id (`u64`), status (`u16`), header count (`u32`), name/value pairs, body |
+//! | 3 ready | worker to runtime | protocol version (`u16`), build id; sent once, after the worker booted |
 //! | 4 stop | runtime to worker | none; the worker finishes and exits |
+//!
+//! A parameter is a kind byte (1 int, 2 string) and a byte field: an int as
+//! its canonical decimal text, a string as its bytes. The response echoes
+//! the request's id; the ready frame names the artifact build the worker
+//! loaded (ADR-0015, version 2).
 //!
 //! A new kind or field needs a new [`PROTOCOL_VERSION`]. The PHP side is
 //! `src/Worker/Frame/` (`Ocean\Worker\Frame\Codec`).
@@ -25,7 +30,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The protocol version this runtime speaks. A worker announces its version
 /// in the ready frame; any other version is refused.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Largest accepted payload, so a corrupt length cannot trigger a huge
 /// allocation.
@@ -36,12 +41,30 @@ const KIND_RESPONSE: u8 = 2;
 const KIND_READY: u8 = 3;
 const KIND_STOP: u8 = 4;
 
+const PARAM_INT: u8 = 1;
+const PARAM_STRING: u8 = 2;
+
 /// Name/value pairs in the order they were received.
 pub type Headers = Vec<(Bytes, Bytes)>;
+
+/// A route parameter's value, as the route's pattern typed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Param {
+    Int(i64),
+    /// UTF-8 text, percent-decoded.
+    String(Bytes),
+}
 
 /// A request for a worker to handle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
+    /// Unique among the requests one runtime process sends; the response
+    /// echoes it.
+    pub id: u64,
+    /// The index of the matched route in the artifact's table.
+    pub route: u32,
+    /// The route's parameters, in path order.
+    pub params: Vec<Param>,
     pub method: Bytes,
     /// Path and query, as received.
     pub target: Bytes,
@@ -52,6 +75,8 @@ pub struct Request {
 /// A worker's answer to a [`Request`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response {
+    /// The id of the request it answers.
+    pub id: u64,
     pub status: u16,
     pub headers: Headers,
     pub body: Bytes,
@@ -60,8 +85,11 @@ pub struct Response {
 /// What a worker can send to the runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerMessage {
-    /// The worker booted and speaks [`PROTOCOL_VERSION`].
-    Ready,
+    /// The worker booted, speaks [`PROTOCOL_VERSION`], and loaded the
+    /// artifact build with this id.
+    Ready {
+        build: Bytes,
+    },
     Response(Response),
 }
 
@@ -112,12 +140,32 @@ impl Request {
     ///
     /// # Errors
     ///
-    /// [`FrameError::TooLarge`] if the payload exceeds [`MAX_PAYLOAD`].
+    /// [`FrameError::TooLarge`] if the payload exceeds [`MAX_PAYLOAD`] or
+    /// there are more parameters than a `u16` counts.
     pub fn to_frame(&self) -> Result<Bytes, FrameError> {
+        let params: Vec<(u8, Bytes)> = self
+            .params
+            .iter()
+            .map(|param| match param {
+                Param::Int(value) => (PARAM_INT, Bytes::from(value.to_string())),
+                Param::String(value) => (PARAM_STRING, value.clone()),
+            })
+            .collect();
         let fields = [&self.method, &self.target, &self.body]
             .into_iter()
             .chain(self.headers.iter().flat_map(|(name, value)| [name, value]));
-        let payload_len = 1 + 4 + fields.map(|field| 4 + field.len()).sum::<usize>();
+        let payload_len = 1
+            + 8
+            + 4
+            + 2
+            + params
+                .iter()
+                .map(|(_, value)| 1 + 4 + value.len())
+                .sum::<usize>()
+            + 4
+            + fields.map(|field| 4 + field.len()).sum::<usize>();
+        let param_count =
+            u16::try_from(params.len()).map_err(|_| FrameError::TooLarge(payload_len))?;
         if payload_len > MAX_PAYLOAD {
             return Err(FrameError::TooLarge(payload_len));
         }
@@ -125,6 +173,13 @@ impl Request {
         let mut frame = BytesMut::with_capacity(4 + payload_len);
         put_len(&mut frame, payload_len);
         frame.put_u8(KIND_REQUEST);
+        frame.put_u64(self.id);
+        frame.put_u32(self.route);
+        frame.put_u16(param_count);
+        for (kind, value) in &params {
+            frame.put_u8(*kind);
+            put_field(&mut frame, value);
+        }
         put_field(&mut frame, &self.method);
         put_field(&mut frame, &self.target);
         put_len(&mut frame, self.headers.len());
@@ -153,11 +208,15 @@ impl WorkerMessage {
     pub fn decode(mut payload: Bytes) -> Result<Self, FrameError> {
         let message = match take_u8(&mut payload)? {
             KIND_READY => {
+                // The version first: a worker of another version need not
+                // lay out the rest as this one does.
                 let version = take_u16(&mut payload)?;
                 if version != PROTOCOL_VERSION {
                     return Err(FrameError::UnsupportedVersion(version));
                 }
-                Self::Ready
+                Self::Ready {
+                    build: take_field(&mut payload)?,
+                }
             }
             KIND_RESPONSE => Self::Response(take_response(&mut payload)?),
             kind => return Err(FrameError::UnexpectedKind(kind)),
@@ -204,6 +263,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Opti
 }
 
 fn take_response(payload: &mut Bytes) -> Result<Response, FrameError> {
+    let id = payload.try_get_u64().map_err(|_| FrameError::Truncated)?;
     let status = take_u16(payload)?;
     let count = take_u32(payload)?;
     // Each pair needs at least 8 bytes, so a bogus count cannot reserve more
@@ -216,6 +276,7 @@ fn take_response(payload: &mut Bytes) -> Result<Response, FrameError> {
     }
     let body = take_field(payload)?;
     Ok(Response {
+        id,
         status,
         headers,
         body,
@@ -261,8 +322,13 @@ mod tests {
     // tests/php/Worker/Frame/CodecTest.php.
 
     const REQUEST_FRAME: &[u8] = &[
-        0, 0, 0, 59, // payload length
+        0, 0, 0, 89, // payload length
         1,  // kind: request
+        0, 0, 0, 0, 0, 0, 0, 7, // request id
+        0, 0, 0, 3, // route id
+        0, 2, // parameter count
+        1, 0, 0, 0, 3, b'-', b'4', b'2', // int -42
+        2, 0, 0, 0, 3, 0xc3, 0xa9, b'/', // string "é/"
         0, 0, 0, 4, b'P', b'O', b'S', b'T', // method
         0, 0, 0, 6, b'/', b'a', b'?', b'b', b'=', b'1', // target
         0, 0, 0, 2, // header count
@@ -273,16 +339,27 @@ mod tests {
 
     const RESPONSE_PAYLOAD: &[u8] = &[
         2, // kind: response
+        0, 0, 0, 0, 0, 0, 0, 7, // request id
         0, 201, // status
         0, 0, 0, 1, // header count
         0, 0, 0, 1, b'a', 0, 0, 0, 0, // "a": ""
         0, 0, 0, 2, b'o', b'k', // body
     ];
 
-    const READY_PAYLOAD: &[u8] = &[3, 0, 1];
+    const READY_PAYLOAD: &[u8] = &[
+        3, // kind: ready
+        0, 2, // protocol version
+        0, 0, 0, 2, b'b', b'1', // build id
+    ];
 
     fn request() -> Request {
         Request {
+            id: 7,
+            route: 3,
+            params: vec![
+                Param::Int(-42),
+                Param::String(Bytes::from_static("é/".as_bytes())),
+            ],
             method: Bytes::from_static(b"POST"),
             target: Bytes::from_static(b"/a?b=1"),
             headers: vec![
@@ -308,6 +385,7 @@ mod tests {
         assert_eq!(
             WorkerMessage::decode(Bytes::from_static(RESPONSE_PAYLOAD)),
             Ok(WorkerMessage::Response(Response {
+                id: 7,
                 status: 201,
                 headers: vec![(Bytes::from_static(b"a"), Bytes::new())],
                 body: Bytes::from_static(b"ok"),
@@ -319,18 +397,26 @@ mod tests {
     fn ready_decodes_and_checks_the_version() {
         assert_eq!(
             WorkerMessage::decode(Bytes::from_static(READY_PAYLOAD)),
-            Ok(WorkerMessage::Ready)
+            Ok(WorkerMessage::Ready {
+                build: Bytes::from_static(b"b1")
+            })
         );
-        assert_eq!(
-            WorkerMessage::decode(Bytes::from_static(&[3, 0, 2])),
-            Err(FrameError::UnsupportedVersion(2))
-        );
+        // A version 1 worker's ready frame has no build id: the version is
+        // what it is refused for.
+        for (payload, version) in [(&[3, 0, 1][..], 1), (&[3, 0, 3, 9, 9][..], 3)] {
+            assert_eq!(
+                WorkerMessage::decode(Bytes::from_static(payload)),
+                Err(FrameError::UnsupportedVersion(version))
+            );
+        }
         assert_eq!(
             WorkerMessage::decode(Bytes::from_static(&[3, 0])),
             Err(FrameError::Truncated)
         );
+        let mut trailing = READY_PAYLOAD.to_vec();
+        trailing.push(0);
         assert_eq!(
-            WorkerMessage::decode(Bytes::from_static(&[3, 0, 1, 0])),
+            WorkerMessage::decode(Bytes::from(trailing)),
             Err(FrameError::TrailingBytes(1))
         );
     }
@@ -371,8 +457,32 @@ mod tests {
 
         // A huge header count with no data fails cleanly, without reserving
         // memory for it.
-        let bogus = Bytes::from_static(&[2, 0, 200, 0xff, 0xff, 0xff, 0xff]);
+        let bogus =
+            Bytes::from_static(&[2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 200, 0xff, 0xff, 0xff, 0xff]);
         assert_eq!(WorkerMessage::decode(bogus), Err(FrameError::Truncated));
+    }
+
+    #[test]
+    fn int_parameters_travel_as_canonical_decimal_text() {
+        for (value, text) in [
+            (0, "0"),
+            (7, "7"),
+            (i64::MAX, "9223372036854775807"),
+            (i64::MIN, "-9223372036854775808"),
+        ] {
+            let request = Request {
+                params: vec![Param::Int(value)],
+                ..request()
+            };
+            let frame = request.to_frame().unwrap();
+            // After the length, kind, id, route and count: kind byte, length,
+            // text.
+            let at = 4 + 1 + 8 + 4 + 2;
+            assert_eq!(frame[at], PARAM_INT);
+            let len = u32::from_be_bytes(frame[at + 1..at + 5].try_into().unwrap());
+            let len = usize::try_from(len).unwrap();
+            assert_eq!(&frame[at + 5..at + 5 + len], text.as_bytes());
+        }
     }
 
     #[test]

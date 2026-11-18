@@ -8,6 +8,7 @@ use std::future::Future;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -32,7 +33,10 @@ fn worker(mode: &str) -> WorkerCommand {
 }
 
 fn options(size: usize) -> PoolOptions {
-    PoolOptions::new(NonZeroUsize::new(size).expect("at least one worker"))
+    PoolOptions::new(
+        NonZeroUsize::new(size).expect("at least one worker"),
+        Bytes::from_static(b"test"),
+    )
 }
 
 async fn start(mode: &str, options: PoolOptions) -> Arc<Pool> {
@@ -42,7 +46,11 @@ async fn start(mode: &str, options: PoolOptions) -> Arc<Pool> {
 }
 
 fn request(target: &str, body: &'static [u8]) -> Request {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     Request {
+        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        route: 0,
+        params: vec![],
         method: Bytes::from_static(b"POST"),
         target: Bytes::copy_from_slice(target.as_bytes()),
         headers: vec![],
@@ -259,19 +267,24 @@ async fn workers_that_cannot_boot_fail_the_start() {
 
     for (mode, expected) in [
         ("exit-at-boot", "Exited"),
-        ("version-2", "UnsupportedVersion(2)"),
+        ("version-1", "UnsupportedVersion(1)"),
+        ("other-build", "OtherBuild"),
         ("never-ready", "NotReady"),
     ] {
         let started = Instant::now();
-        let result = within(mode, Pool::start(worker(mode), options)).await;
+        let result = within(mode, Pool::start(worker(mode), options.clone())).await;
         let error = result
             .err()
             .unwrap_or_else(|| panic!("{mode}: the start succeeded"));
         let matches = match &error {
             PoolError::Boot(BootError::Exited) => expected == "Exited",
-            PoolError::Boot(BootError::Frame(FrameError::UnsupportedVersion(2))) => {
-                expected == "UnsupportedVersion(2)"
+            PoolError::Boot(BootError::Frame(FrameError::UnsupportedVersion(1))) => {
+                expected == "UnsupportedVersion(1)"
             }
+            PoolError::Boot(BootError::OtherBuild {
+                expected: serves,
+                found,
+            }) => expected == "OtherBuild" && serves == "test" && found == "other",
             PoolError::Boot(BootError::NotReady(_)) => expected == "NotReady",
             _ => false,
         };
@@ -380,5 +393,37 @@ async fn every_pid_answers_from_a_live_worker() {
     for _ in 0..10 {
         assert!(idle.contains(&body_of(&pool, "/pid").await));
     }
+    within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
+}
+
+/// A response to another request than the one sent is a protocol error:
+/// the request fails, as when the worker breaks, and the worker is
+/// replaced rather than trusted with the next request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_that_answers_another_request_is_replaced() {
+    let pool = start("wrong-id", options(1)).await;
+    let before = pool.idle_pids();
+    let sent = request("/hello", b"");
+    let error = within("the request", pool.handle(&sent))
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(error, PoolError::OtherRequest { expected, found } if expected == sent.id && found == sent.id + 1),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "worker answered request {} instead of {}",
+            sent.id + 1,
+            sent.id
+        )
+    );
+    within("the replacement", async {
+        while pool.idle_pids().is_empty() || pool.idle_pids() == before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
     within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
 }

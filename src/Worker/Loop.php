@@ -25,22 +25,25 @@ use Ocean\Worker\Frame\StopFrame;
 final readonly class Loop
 {
     /**
-     * @param resource $log where application failures are reported; stderr
-     *                      in a worker, which the runtime passes on
+     * @param resource $log   where application failures are reported; stderr
+     *                        in a worker, which the runtime passes on
+     * @param string   $build the id of the artifact build this worker loaded,
+     *                        announced in the ready frame
      */
     public function __construct(
         private FrameStream $input,
         private FrameStream $output,
         private mixed $log,
+        private string $build,
     ) {}
 
     /**
      * The loop on the worker's stdin, stdout and stderr, as the runtime
-     * starts it.
+     * starts it, for the artifact build $build.
      */
-    public static function onStdio(): self
+    public static function onStdio(string $build): self
     {
-        return new self(new FrameStream(\STDIN), new FrameStream(\STDOUT), \STDERR);
+        return new self(new FrameStream(\STDIN), new FrameStream(\STDOUT), \STDERR, $build);
     }
 
     /**
@@ -52,7 +55,7 @@ final readonly class Loop
     public function run(RequestHandler $handler): Result
     {
         return $this->output
-            ->write(Codec::readyFrame())
+            ->write(Codec::readyFrame($this->build))
             ->andThen(fn (): Result => $this->serve($handler));
     }
 
@@ -103,15 +106,15 @@ final readonly class Loop
                 $request->target,
             ));
 
-            return self::internalErrorFrame();
+            return self::internalErrorFrame($request->id);
         }
 
-        return Codec::encodeResponse($response)->match(
+        return Codec::encodeResponse($request->id, $response)->match(
             ok: static fn (string $frame): string => $frame,
             err: function (FrameError $error) use ($request): string {
                 $this->report("the response to {$request->method} {$request->target} cannot be sent ({$error->name}), answering with 500");
 
-                return self::internalErrorFrame();
+                return self::internalErrorFrame($request->id);
             },
         );
     }
@@ -125,9 +128,9 @@ final readonly class Loop
         @fwrite($this->log, "ocean-worker: {$message}\n");
     }
 
-    private static function internalErrorFrame(): string
+    private static function internalErrorFrame(int $requestId): string
     {
-        return Codec::encodeResponse(new ResponseFrame(
+        return Codec::encodeResponse($requestId, new ResponseFrame(
             500,
             [['content-type', 'text/plain; charset=utf-8']],
             "Internal Server Error\n",

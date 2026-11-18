@@ -18,6 +18,10 @@ use tokio::process::{Child, ChildStderr, Command};
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_ocean-runtime");
 
+/// The build id of the tests' artifacts, and the one the fixtures announce
+/// when no artifact sets `$build` (the pool tests start them directly).
+pub const TEST_BUILD: &str = "test";
+
 /// An artifact in a fresh temporary directory, removed on drop.
 pub struct Artifact {
     pub dir: PathBuf,
@@ -65,12 +69,17 @@ impl Artifact {
             .replace('\'', "\\'");
         std::fs::write(
             artifact.dir.join("worker.php"),
-            format!("<?php\n\ndeclare(strict_types=1);\n\n{prelude}\nrequire '{quoted}';\n"),
+            // `$build` stands in for the build id sea build will generate;
+            // the fixtures announce it in their ready frame.
+            format!(
+                "<?php\n\ndeclare(strict_types=1);\n\n$build = '{TEST_BUILD}';\n{prelude}\nrequire '{quoted}';\n"
+            ),
         )
         .expect("worker script written");
         ocean_artifact::write(
             &artifact.dir,
             &Manifest {
+                build: TEST_BUILD.to_owned(),
                 worker: "worker.php".to_owned(),
                 routes: routes
                     .iter()

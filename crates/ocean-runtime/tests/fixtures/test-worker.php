@@ -6,15 +6,20 @@ declare(strict_types=1);
 // The first argument picks a behaviour:
 //   normal        answers requests until a stop frame or the end of stdin
 //   ignore-stop   like normal, but hangs on a stop frame instead of exiting
-//   version-2     announces protocol version 2 in its ready frame
+//   version-1     sends the ready frame of protocol version 1
+//   other-build   announces the build "other"
+//   wrong-id      answers with the request id plus one
 //   never-ready   never sends its ready frame
 //   exit-at-boot  exits with 3 before its ready frame
+// It announces the build in $build, which the artifact's worker script sets,
+// or "test" when it runs on its own (tests/pool.rs).
 // Routes: /hello, /echo (method header, body unchanged), /pid, /crash (the
 // worker kills itself after reading the request), /sleep?ms=N, /grow?mb=N
 // (keeps N MiB allocated, to cross a memory limit), /raw?status=N (answers
 // with that status and a header PHP must not set: transfer-encoding),
-// /quit (answers, then the worker exits with 0 on its own), /orders/N
-// (answers "order N").
+// /quit (answers, then the worker exits with 0 on its own). A request whose
+// route has parameters is answered with the route id in x-route and the
+// parameters as a JSON list, typed as they arrived.
 
 require \dirname(__DIR__, 4) . '/vendor/autoload.php';
 
@@ -41,8 +46,13 @@ $fail = static function (FrameError $error): never {
     exit(1);
 };
 
-$ready = $mode === 'version-2' ? pack('NCn', 3, 3, 2) : Codec::readyFrame();
+$ready = match ($mode) {
+    'version-1' => pack('NCn', 3, 3, 1),
+    'other-build' => Codec::readyFrame('other'),
+    default => Codec::readyFrame($build ?? 'test'),
+};
 $output->write($ready)->match(ok: static fn (): null => null, err: $fail);
+$answerTo = static fn (RequestFrame $request): int => $mode === 'wrong-id' ? $request->id + 1 : $request->id;
 
 while (true) {
     $payload = $input->read()->match(ok: static fn (?string $payload): ?string => $payload, err: $fail);
@@ -61,7 +71,7 @@ while (true) {
         exit(0);
     }
 
-    $frame = Codec::encodeResponse(respond($message))->match(ok: static fn (string $frame): string => $frame, err: $fail);
+    $frame = Codec::encodeResponse($answerTo($message), respond($message))->match(ok: static fn (string $frame): string => $frame, err: $fail);
     $output->write($frame)->match(ok: static fn (): null => null, err: $fail);
     if ($message->target === '/quit') {
         exit(0);
@@ -72,8 +82,12 @@ function respond(RequestFrame $request): ResponseFrame
 {
     $path = strtok($request->target, '?');
     parse_str((string) parse_url($request->target, \PHP_URL_QUERY), $query);
-    if (\is_string($path) && str_starts_with($path, '/orders/')) {
-        return new ResponseFrame(200, [], 'order ' . substr($path, \strlen('/orders/')));
+    if ($request->params !== []) {
+        return new ResponseFrame(
+            200,
+            [['x-route', (string) $request->route]],
+            json_encode($request->params, \JSON_THROW_ON_ERROR | \JSON_UNESCAPED_SLASHES | \JSON_UNESCAPED_UNICODE),
+        );
     }
 
     return match ($path) {

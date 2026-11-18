@@ -19,6 +19,7 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -34,7 +35,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, warn};
 
-use crate::ipc::frame;
+use crate::ipc::frame::{self, Param};
 use crate::ipc::pool::{Pool, PoolError};
 use crate::router::{Found, Router};
 use crate::tls;
@@ -80,12 +81,18 @@ pub enum Drain {
 pub struct App {
     pool: Option<Arc<Pool>>,
     router: Arc<Router>,
+    /// The last request id given to a worker request (ADR-0015).
+    requests: Arc<AtomicU64>,
 }
 
 impl App {
     #[must_use]
     pub fn new(pool: Option<Arc<Pool>>, router: Arc<Router>) -> Self {
-        Self { pool, router }
+        Self {
+            pool,
+            router,
+            requests: Arc::default(),
+        }
     }
 
     /// Ready to take traffic: a worker is admitted, or none is configured.
@@ -98,8 +105,11 @@ impl App {
             "/healthz" => probe(request.method(), true),
             "/readyz" => probe(request.method(), self.ready()),
             path => match self.router.find(request.method(), path) {
-                Found::Route { .. } => match self.pool {
-                    Some(pool) => php(&pool, request).await,
+                Found::Route { id, params } => match self.pool {
+                    Some(pool) => {
+                        let request_id = self.requests.fetch_add(1, Ordering::Relaxed) + 1;
+                        php(&pool, request, request_id, id, params).await
+                    }
                     None => text(StatusCode::NOT_FOUND, "Not Found\n"),
                 },
                 Found::MethodNotAllowed(allow) => {
@@ -237,7 +247,15 @@ fn probe(method: &Method, ok: bool) -> Response<Full<Bytes>> {
     }
 }
 
-async fn php(pool: &Arc<Pool>, request: Request<Incoming>) -> Response<Full<Bytes>> {
+/// Hands a routed request to a worker: `id` is its request id, `route` and
+/// `params` what the router matched.
+async fn php(
+    pool: &Arc<Pool>,
+    request: Request<Incoming>,
+    id: u64,
+    route: u32,
+    params: Vec<Param>,
+) -> Response<Full<Bytes>> {
     let (parts, body) = request.into_parts();
     let body = match Limited::new(body, MAX_BODY).collect().await {
         Ok(collected) => collected.to_bytes(),
@@ -247,6 +265,9 @@ async fn php(pool: &Arc<Pool>, request: Request<Incoming>) -> Response<Full<Byte
         Err(_) => return text(StatusCode::BAD_REQUEST, "Bad Request\n"),
     };
     let request = frame::Request {
+        id,
+        route,
+        params,
         method: Bytes::copy_from_slice(parts.method.as_str().as_bytes()),
         target: Bytes::copy_from_slice(
             parts
@@ -264,16 +285,16 @@ async fn php(pool: &Arc<Pool>, request: Request<Incoming>) -> Response<Full<Byte
     let uri = String::from_utf8_lossy(&request.target);
     match pool.handle(&request).await {
         Ok(response) => into_http(response).unwrap_or_else(|reason| {
-            error!(%method, %uri, %reason, "invalid response from a worker, answering 502");
+            error!(request = id, %method, %uri, %reason, "invalid response from a worker, answering 502");
             text(StatusCode::BAD_GATEWAY, "Bad Gateway\n")
         }),
         Err(PoolError::Closed) => text(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable\n"),
         Err(PoolError::Timeout) => {
-            error!(%method, %uri, "the worker timed out, answering 504");
+            error!(request = id, %method, %uri, "the worker timed out, answering 504");
             text(StatusCode::GATEWAY_TIMEOUT, "Gateway Timeout\n")
         }
         Err(error) => {
-            error!(%method, %uri, %error, "the worker failed, answering 502");
+            error!(request = id, %method, %uri, %error, "the worker failed, answering 502");
             text(StatusCode::BAD_GATEWAY, "Bad Gateway\n")
         }
     }
@@ -355,6 +376,7 @@ mod tests {
 
     fn worker_response(status: u16, headers: &[(&'static str, &'static [u8])]) -> frame::Response {
         frame::Response {
+            id: 1,
             status,
             headers: headers
                 .iter()

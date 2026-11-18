@@ -93,9 +93,12 @@ pub struct WorkerCommand {
     pub args: Vec<OsString>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct PoolOptions {
     pub size: NonZeroUsize,
+    /// The artifact build the runtime serves. A worker that announces
+    /// another build in its ready frame is refused (ADR-0015).
+    pub build: Bytes,
     /// Longest a worker may take for one request before it is killed and
     /// replaced.
     pub request_timeout: Duration,
@@ -111,9 +114,10 @@ pub struct PoolOptions {
 
 impl PoolOptions {
     #[must_use]
-    pub fn new(size: NonZeroUsize) -> Self {
+    pub fn new(size: NonZeroUsize, build: Bytes) -> Self {
         Self {
             size,
+            build,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             boot_timeout: DEFAULT_BOOT_TIMEOUT,
             max_rss: None,
@@ -169,6 +173,8 @@ pub enum BootError {
     Frame(FrameError),
     /// Its first frame is a response, not the ready frame.
     UnexpectedResponse,
+    /// It loaded another artifact build than the one the runtime serves.
+    OtherBuild { expected: Bytes, found: Bytes },
     /// Reading its first frame failed.
     Io(io::Error),
 }
@@ -180,6 +186,12 @@ impl fmt::Display for BootError {
             Self::NotReady(after) => write!(f, "it was not ready within {after:?}"),
             Self::Frame(error) => write!(f, "its ready frame is invalid: {error}"),
             Self::UnexpectedResponse => f.write_str("it sent a response before reporting ready"),
+            Self::OtherBuild { expected, found } => write!(
+                f,
+                "it loaded build {}, the runtime serves build {}",
+                String::from_utf8_lossy(found),
+                String::from_utf8_lossy(expected)
+            ),
             Self::Io(error) => write!(f, "reading its ready frame failed: {error}"),
         }
     }
@@ -200,6 +212,8 @@ pub enum PoolError {
     Frame(FrameError),
     /// The worker sent a second ready frame instead of an answer.
     UnexpectedReady,
+    /// The worker answered another request than the one it was sent.
+    OtherRequest { expected: u64, found: u64 },
     /// The worker did not answer within the request timeout.
     Timeout,
     /// The pool is shutting down.
@@ -215,6 +229,9 @@ impl fmt::Display for PoolError {
             Self::WorkerExited => f.write_str("worker exited without answering"),
             Self::Frame(error) => write!(f, "invalid frame: {error}"),
             Self::UnexpectedReady => f.write_str("worker sent a ready frame instead of an answer"),
+            Self::OtherRequest { expected, found } => {
+                write!(f, "worker answered request {found} instead of {expected}")
+            }
             Self::Timeout => f.write_str("worker did not answer within the request timeout"),
             Self::Closed => f.write_str("worker pool is shutting down"),
         }
@@ -272,7 +289,11 @@ impl Worker {
         let boot_timeout = pool.options.boot_timeout;
         let ready = match tokio::time::timeout(boot_timeout, frame::read_frame(&mut output)).await {
             Ok(Ok(Some(payload))) => match WorkerMessage::decode(payload) {
-                Ok(WorkerMessage::Ready) => Ok(()),
+                Ok(WorkerMessage::Ready { build }) if build == pool.options.build => Ok(()),
+                Ok(WorkerMessage::Ready { build }) => Err(BootError::OtherBuild {
+                    expected: pool.options.build.clone(),
+                    found: build,
+                }),
                 Ok(WorkerMessage::Response(_)) => Err(BootError::UnexpectedResponse),
                 Err(error) => Err(BootError::Frame(error)),
             },
@@ -336,14 +357,19 @@ impl Worker {
         frame::write_frame(&mut self.input, frame_bytes).await
     }
 
-    async fn receive(&mut self) -> Result<Response, PoolError> {
+    /// The worker's answer to request `id`.
+    async fn receive(&mut self, id: u64) -> Result<Response, PoolError> {
         let payload = frame::read_frame(&mut self.output)
             .await
             .map_err(PoolError::Io)?
             .ok_or(PoolError::WorkerExited)?;
         match WorkerMessage::decode(payload).map_err(PoolError::Frame)? {
-            WorkerMessage::Response(response) => Ok(response),
-            WorkerMessage::Ready => Err(PoolError::UnexpectedReady),
+            WorkerMessage::Response(response) if response.id == id => Ok(response),
+            WorkerMessage::Response(response) => Err(PoolError::OtherRequest {
+                expected: id,
+                found: response.id,
+            }),
+            WorkerMessage::Ready { .. } => Err(PoolError::UnexpectedReady),
         }
     }
 
@@ -527,17 +553,19 @@ impl Pool {
         command: WorkerCommand,
         options: PoolOptions,
     ) -> Result<Arc<Self>, PoolError> {
+        let size = options.size.get();
+        let boot_timeout = options.boot_timeout;
         let pool = Arc::new(Self {
             command,
             options,
-            idle: Mutex::new(Vec::with_capacity(options.size.get())),
+            idle: Mutex::new(Vec::with_capacity(size)),
             available: Semaphore::new(0),
             admitted: AtomicUsize::new(0),
             restarts: Mutex::new(RestartStats::default()),
         });
 
         let mut boots = JoinSet::new();
-        for _ in 0..options.size.get() {
+        for _ in 0..size {
             let pool = Arc::clone(&pool);
             boots.spawn(async move { Worker::spawn(&pool).await });
         }
@@ -550,7 +578,7 @@ impl Pool {
             }
         }
         if let Some(error) = failure {
-            pool.shutdown(options.boot_timeout).await;
+            pool.shutdown(boot_timeout).await;
             return Err(error);
         }
         Ok(pool)
@@ -572,7 +600,7 @@ impl Pool {
         let mut attempt = 1;
         loop {
             let worker = self.take_live().await?;
-            let exchange = exchange(Arc::clone(self), worker, frame_bytes.clone());
+            let exchange = exchange(Arc::clone(self), worker, frame_bytes.clone(), request.id);
             match CompleteOnDrop::new(exchange).await {
                 Attempt::Done(result) => return result,
                 // The request never reached PHP: try another worker.
@@ -749,11 +777,11 @@ enum Attempt {
 /// Sends `frame_bytes` to `worker` and waits for its answer, then returns
 /// the worker to the pool, or drops it (it is killed and replaced) if it
 /// failed. Owns everything it uses, so it can finish in the background.
-async fn exchange(pool: Arc<Pool>, mut worker: Worker, frame_bytes: Bytes) -> Attempt {
+async fn exchange(pool: Arc<Pool>, mut worker: Worker, frame_bytes: Bytes, id: u64) -> Attempt {
     if let Err(error) = worker.send(&frame_bytes).await {
         return Attempt::NotDelivered(error);
     }
-    match tokio::time::timeout(pool.options.request_timeout, worker.receive()).await {
+    match tokio::time::timeout(pool.options.request_timeout, worker.receive(id)).await {
         Ok(Ok(response)) => {
             pool.return_or_retire(worker);
             Attempt::Done(Ok(response))
@@ -857,8 +885,24 @@ mod tests {
             "PHP worker did not boot: it was not ready within 300ms"
         );
         assert_eq!(
-            PoolError::Boot(BootError::Frame(FrameError::UnsupportedVersion(2))).to_string(),
-            "PHP worker did not boot: its ready frame is invalid: worker speaks protocol version 2, the runtime speaks 1"
+            PoolError::Boot(BootError::Frame(FrameError::UnsupportedVersion(1))).to_string(),
+            "PHP worker did not boot: its ready frame is invalid: worker speaks protocol version 1, the runtime speaks 2"
+        );
+        assert_eq!(
+            PoolError::Boot(BootError::OtherBuild {
+                expected: Bytes::from_static(b"b2"),
+                found: Bytes::from_static(b"b1"),
+            })
+            .to_string(),
+            "PHP worker did not boot: it loaded build b1, the runtime serves build b2"
+        );
+        assert_eq!(
+            PoolError::OtherRequest {
+                expected: 7,
+                found: 8
+            }
+            .to_string(),
+            "worker answered request 8 instead of 7"
         );
     }
 }

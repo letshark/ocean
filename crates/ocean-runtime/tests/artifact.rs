@@ -1,7 +1,8 @@
 //! The binary boots only from a valid artifact (plan gate 1): a missing,
 //! malformed, older or mismatched artifact, or one without its worker
 //! script, fails the start with exit code 1 before any worker boots. A
-//! relative artifact directory is found from the working directory, as
+//! worker that loaded another build is refused too. A relative artifact
+//! directory is found from the working directory, as
 //! `--artifact=build` in an image's working directory is. Needs `php` on
 //! the PATH and the Composer autoloader at the repository root.
 
@@ -77,7 +78,7 @@ async fn an_invalid_artifact_fails_the_start_with_exit_code_1() {
         ),
         (
             format!(
-                r#"{{"format": 1, "ocean": "{OCEAN_VERSION}", "worker": "../worker.php", "routes": []}}"#
+                r#"{{"format": 1, "ocean": "{OCEAN_VERSION}", "build": "test", "worker": "../worker.php", "routes": []}}"#
             ),
             format!(
                 "invalid artifact manifest {}: the worker \"../worker.php\" is not a path inside",
@@ -86,7 +87,7 @@ async fn an_invalid_artifact_fails_the_start_with_exit_code_1() {
         ),
         (
             format!(
-                r#"{{"format": 1, "ocean": "{OCEAN_VERSION}", "worker": "gone.php", "routes": []}}"#
+                r#"{{"format": 1, "ocean": "{OCEAN_VERSION}", "build": "test", "worker": "gone.php", "routes": []}}"#
             ),
             format!(
                 "the worker script {} is missing or not a file",
@@ -94,7 +95,9 @@ async fn an_invalid_artifact_fails_the_start_with_exit_code_1() {
             ),
         ),
         (
-            format!(r#"{{"format": 1, "ocean": "{OCEAN_VERSION}", "worker": "worker.php"}}"#),
+            format!(
+                r#"{{"format": 1, "ocean": "{OCEAN_VERSION}", "build": "test", "worker": "worker.php"}}"#
+            ),
             format!(
                 "invalid artifact manifest {}: no \"routes\" field",
                 manifest.display()
@@ -102,10 +105,10 @@ async fn an_invalid_artifact_fails_the_start_with_exit_code_1() {
         ),
         (
             format!(
-                r#"{{"format": 1, "ocean": "{OCEAN_VERSION}", "worker": "worker.php", "routes": [{{"method": "GET", "path": "/healthz", "action": "App\\Health"}}]}}"#
+                r#"{{"format": 1, "ocean": "{OCEAN_VERSION}", "build": "test", "worker": "worker.php", "routes": [{{"method": "GET", "path": "/healthz", "action": "App\\Health"}}]}}"#
             ),
             format!(
-                "invalid artifact manifest {}: route 0: the path /healthz is answered by the runtime",
+                "invalid artifact manifest {}: route 0 (GET /healthz): the path \"/healthz\" is answered by the runtime",
                 manifest.display()
             ),
         ),
@@ -153,4 +156,31 @@ async fn a_relative_artifact_is_found_from_the_working_directory() {
     runtime.signal("TERM");
     let (success, log) = runtime.wait().await;
     assert!(success, "{log}");
+}
+
+/// A worker that loaded another build than the artifact's (ADR-0015) is
+/// refused: here the worker script announces "other", the manifest "test".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_of_another_build_fails_the_start() {
+    let artifact = Artifact::running_after("$build = 'other';", "test-worker.php");
+    let output = tokio::time::timeout(
+        Duration::from_secs(15),
+        Command::new(BIN)
+            .args(["--listen=127.0.0.1:0", "--workers=1", &artifact.arg()])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("the runtime gives up within 15 s")
+    .expect("the binary runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    let failure = find(&stderr, "cannot start the PHP workers");
+    assert_eq!(failure.len(), 1, "{stderr}");
+    assert_eq!(
+        failure[0]["error"],
+        "PHP worker did not boot: it loaded build other, the runtime serves build test",
+        "{stderr}"
+    );
+    assert!(!logged(&stderr, "listening"), "{stderr}");
 }

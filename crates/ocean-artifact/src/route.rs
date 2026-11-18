@@ -60,18 +60,27 @@ impl Route {
     /// A message naming what is wrong: an unknown method, a malformed or
     /// reserved path, or an action that is not a PHP class name.
     pub fn new(method: &str, path: &str, action: &str) -> Result<Self, String> {
+        // Names are quoted as written, without escaping, so a PHP class
+        // name reads with single backslashes.
         if !METHODS.contains(&method) {
             return Err(format!(
-                "the method {method:?} is not one of {}",
+                "the method \"{method}\" is not one of {}",
                 METHODS.join(", ")
             ));
         }
         if RESERVED_PATHS.contains(&path) {
-            return Err(format!("the path {path} is answered by the runtime"));
+            return Err(format!("the path \"{path}\" is answered by the runtime"));
         }
         let segments = parse_path(path)?;
+        if let Some(rest) = action.strip_prefix('\\')
+            && is_class_name(rest)
+        {
+            return Err(format!(
+                "the action \"{action}\" starts with \\; write it as \"{rest}\""
+            ));
+        }
         if !is_class_name(action) {
-            return Err(format!("the action {action:?} is not a PHP class name"));
+            return Err(format!("the action \"{action}\" is not a PHP class name"));
         }
         Ok(Self {
             method: method.to_owned(),
@@ -136,7 +145,7 @@ pub(crate) fn check_table(routes: &[Route]) -> Result<(), String> {
 
 fn parse_path(path: &str) -> Result<Vec<Segment>, String> {
     let Some(rest) = path.strip_prefix('/') else {
-        return Err(format!("the path {path:?} does not start with /"));
+        return Err(format!("the path \"{path}\" does not start with /"));
     };
     if rest.is_empty() {
         return Ok(Vec::new());
@@ -145,12 +154,13 @@ fn parse_path(path: &str) -> Result<Vec<Segment>, String> {
     let mut names: Vec<&str> = Vec::new();
     for text in rest.split('/') {
         if text.is_empty() {
-            return Err(format!("the path {path:?} has an empty segment"));
+            return Err(format!("the path \"{path}\" has an empty segment"));
         }
         if let Some(inner) = text.strip_prefix('{') {
             let Some(inner) = inner.strip_suffix('}') else {
                 return Err(format!(
-                    "the path {path:?} has an unclosed parameter {text:?}"
+                    "the path \"{path}\" has a parameter \"{text}\" that does not end \
+                     the segment with }}"
                 ));
             };
             let (name, kind) = match inner.split_once(':') {
@@ -159,20 +169,20 @@ fn parse_path(path: &str) -> Result<Vec<Segment>, String> {
                 Some((name, "int")) => (name, ParamKind::Int),
                 Some((_, kind)) => {
                     return Err(format!(
-                        "the path {path:?} has a parameter of unknown type {kind:?}; \
+                        "the path \"{path}\" has a parameter of unknown type \"{kind}\"; \
                          expected int or string"
                     ));
                 }
             };
             if !is_identifier(name) {
                 return Err(format!(
-                    "the path {path:?} has a parameter whose name {name:?} is not a PHP \
-                     variable name"
+                    "the path \"{path}\" has a parameter whose name \"{name}\" is not a \
+                     PHP variable name"
                 ));
             }
             if names.contains(&name) {
                 return Err(format!(
-                    "the path {path:?} names the parameter {name:?} twice"
+                    "the path \"{path}\" names the parameter \"{name}\" twice"
                 ));
             }
             names.push(name);
@@ -185,9 +195,14 @@ fn parse_path(path: &str) -> Result<Vec<Segment>, String> {
             .all(|c| c.is_ascii_alphanumeric() || SEGMENT_PUNCTUATION.contains(c))
         {
             segments.push(Segment::Static(text.to_owned()));
+        } else if text.contains(['{', '}']) {
+            return Err(format!(
+                "the path \"{path}\" has a segment \"{text}\" that mixes text and a \
+                 parameter; a parameter is a whole segment"
+            ));
         } else {
             return Err(format!(
-                "the path {path:?} has a segment {text:?} with a character that needs \
+                "the path \"{path}\" has a segment \"{text}\" with a character that needs \
                  percent-encoding"
             ));
         }
@@ -270,7 +285,18 @@ mod tests {
             ("GET", "/orders/", "A", "has an empty segment"),
             ("GET", "//", "A", "has an empty segment"),
             ("GET", "/a//b", "A", "has an empty segment"),
-            ("GET", "/{id", "A", "unclosed parameter"),
+            (
+                "GET",
+                "/{id",
+                "A",
+                "the path \"/{id\" has a parameter \"{id\" that does not end the segment with }",
+            ),
+            (
+                "GET",
+                "/{id}x",
+                "A",
+                "has a parameter \"{id}x\" that does not end the segment",
+            ),
             ("GET", "/{id:float}", "A", "unknown type \"float\""),
             ("GET", "/{}", "A", "name \"\" is not a PHP variable name"),
             ("GET", "/{1st}", "A", "name \"1st\""),
@@ -283,21 +309,45 @@ mod tests {
             ("GET", "/caf%C3%A9", "A", "needs percent-encoding"),
             ("GET", "/a b", "A", "needs percent-encoding"),
             ("GET", "/a?b", "A", "needs percent-encoding"),
-            ("GET", "/x{id}", "A", "needs percent-encoding"),
+            (
+                "GET",
+                "/a/pre{x}",
+                "A",
+                "the path \"/a/pre{x}\" has a segment \"pre{x}\" that mixes text and a \
+                 parameter; a parameter is a whole segment",
+            ),
             (
                 "GET",
                 "/healthz",
                 "A",
-                "the path /healthz is answered by the runtime",
+                "the path \"/healthz\" is answered by the runtime",
             ),
             (
                 "GET",
                 "/readyz",
                 "A",
-                "the path /readyz is answered by the runtime",
+                "the path \"/readyz\" is answered by the runtime",
             ),
             ("GET", "/", "", "the action \"\" is not a PHP class name"),
-            ("GET", "/", "\\App\\A", "is not a PHP class name"),
+            // Names read as written: one backslash, not an escaped two.
+            (
+                "GET",
+                "/",
+                "App\\Hello-World",
+                "the action \"App\\Hello-World\" is not a PHP class name",
+            ),
+            (
+                "GET",
+                "/",
+                "\\App\\A",
+                "the action \"\\App\\A\" starts with \\; write it as \"App\\A\"",
+            ),
+            (
+                "GET",
+                "/",
+                "\\1",
+                "the action \"\\1\" is not a PHP class name",
+            ),
             ("GET", "/", "App\\", "is not a PHP class name"),
             ("GET", "/", "App\\1A", "is not a PHP class name"),
             ("GET", "/", "App::A", "is not a PHP class name"),

@@ -1,7 +1,8 @@
 //! The binary routes with the artifact's table: a path no route names gets
 //! 404 from the runtime, a known path with another method 405 with
 //! `allow`, `HEAD` is answered by the `GET` route, and a typed parameter
-//! that does not fit is 404 too; only matched requests reach PHP. Uses
+//! that does not fit is 404 too; only matched requests reach PHP, with
+//! the route's id and its typed parameters (protocol version 2). Uses
 //! `tests/fixtures/test-worker.php`, which itself answers every path it
 //! knows, so a 404 or 405 here can only come from the runtime. Needs `php`
 //! on the PATH and the Composer autoloader at the repository root.
@@ -15,6 +16,7 @@ const ROUTES: &[(&str, &str)] = &[
     ("GET", "/hello"),
     ("POST", "/echo"),
     ("GET", "/orders/{id:int}"),
+    ("GET", "/tags/{tag}/{page:int}"),
 ];
 
 #[tokio::test(flavor = "multi_thread")]
@@ -24,7 +26,7 @@ async fn only_routed_requests_reach_php() {
     let startup = runtime.startup_log.concat();
     assert_eq!(
         find(&startup, "PHP workers ready")[0]["routes"],
-        3,
+        4,
         "{startup}"
     );
     let mut stream = runtime.connect().await;
@@ -37,8 +39,19 @@ async fn only_routed_requests_reach_php() {
     );
     let echo = send_body(&mut stream, "POST", "/echo", b"body").await;
     assert_eq!((echo.status, echo.text().as_str()), (200, "body"));
+    // The route id and the parameters reach PHP typed: the fixture answers
+    // with them as JSON.
     let order = get(&mut stream, "/orders/42?expand=lines").await;
-    assert_eq!((order.status, order.text().as_str()), (200, "order 42"));
+    assert_eq!((order.status, order.text().as_str()), (200, "[42]"));
+    assert_eq!(order.header("x-route"), ["2"]);
+    let negative = get(&mut stream, "/orders/-9223372036854775808").await;
+    assert_eq!(negative.text(), "[-9223372036854775808]");
+    let tag = get(&mut stream, "/tags/caf%C3%A9%2Fbar/7").await;
+    assert_eq!(
+        (tag.status, tag.text().as_str()),
+        (200, r#"["café/bar",7]"#)
+    );
+    assert_eq!(tag.header("x-route"), ["3"]);
 
     // HEAD on the GET route: PHP answers, without a body.
     let head = send(&mut stream, "HEAD", "/hello").await;

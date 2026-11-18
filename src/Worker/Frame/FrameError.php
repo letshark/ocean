@@ -19,6 +19,8 @@ enum FrameError
     case UnexpectedKind;
     /** Bytes are left after the last field. */
     case TrailingBytes;
+    /** A route parameter of an unknown kind, or an int that is not one. */
+    case InvalidParameter;
     /** A response status outside 100-999. */
     case InvalidStatus;
     /** The stream ended inside a frame. */

@@ -4,6 +4,7 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use ocean_artifact::Artifact;
 use ocean_runtime::config::{Command, Config, USAGE, WorkerConfig};
 use ocean_runtime::http::{self, App, Drain};
@@ -143,7 +144,10 @@ async fn start_pool(artifact: &Artifact, workers: &WorkerConfig) -> Option<Arc<P
     let options = PoolOptions {
         request_timeout: workers.request_timeout,
         max_rss: workers.max_rss,
-        ..PoolOptions::new(workers.count)
+        ..PoolOptions::new(
+            workers.count,
+            Bytes::from(artifact.manifest().build.clone()),
+        )
     };
     let script = artifact.worker_script().display();
     match Pool::start(command, options).await {

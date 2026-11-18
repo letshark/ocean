@@ -23,6 +23,11 @@ final class CodecTest extends TestCase
 {
     /** The request payload of the Rust test request_frame_layout, without its length prefix. */
     private const string REQUEST_PAYLOAD = "\x01"
+        . "\x00\x00\x00\x00\x00\x00\x00\x07" // request id
+        . "\x00\x00\x00\x03" // route id
+        . "\x00\x02" // parameter count
+        . "\x01\x00\x00\x00\x03-42" // int
+        . "\x02\x00\x00\x00\x03\xc3\xa9/" // string "é/"
         . "\x00\x00\x00\x04POST"
         . "\x00\x00\x00\x06/a?b=1"
         . "\x00\x00\x00\x02"
@@ -31,8 +36,9 @@ final class CodecTest extends TestCase
         . "\x00\x00\x00\x02\x00\xff";
 
     /** The response frame the Rust test response_decodes decodes, length prefix included. */
-    private const string RESPONSE_FRAME = "\x00\x00\x00\x16"
+    private const string RESPONSE_FRAME = "\x00\x00\x00\x1e"
         . "\x02"
+        . "\x00\x00\x00\x00\x00\x00\x00\x07"
         . "\x00\xc9"
         . "\x00\x00\x00\x01"
         . "\x00\x00\x00\x01a\x00\x00\x00\x00"
@@ -43,9 +49,44 @@ final class CodecTest extends TestCase
         $message = self::valueOf(Codec::decodeRuntimeMessage(self::REQUEST_PAYLOAD));
 
         self::assertEquals(
-            new RequestFrame('POST', '/a?b=1', [['accept', 'x'], ['accept', 'y']], "\x00\xff"),
+            new RequestFrame(7, 3, [-42, "\xc3\xa9/"], 'POST', '/a?b=1', [['accept', 'x'], ['accept', 'y']], "\x00\xff"),
             $message,
         );
+        self::assertInstanceOf(RequestFrame::class, $message);
+        self::assertSame([-42, "\xc3\xa9/"], $message->params, 'an int arrives as an int');
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function invalidParameters(): iterable
+    {
+        yield 'int with a leading zero' => ["\x01\x00\x00\x00\x03007"];
+        yield 'int with a plus' => ["\x01\x00\x00\x00\x02+7"];
+        yield 'int that is text' => ["\x01\x00\x00\x00\x03abc"];
+        yield 'int over 64 bits' => ["\x01\x00\x00\x00\x139223372036854775808"];
+        yield 'empty int' => ["\x01\x00\x00\x00\x00"];
+        yield 'unknown kind' => ["\x03\x00\x00\x00\x01x"];
+    }
+
+    #[DataProvider('invalidParameters')]
+    public function testRefusesAParameterThatIsNotWhatItsKindSays(string $param): void
+    {
+        $payload = "\x01" . str_repeat("\x00", 7) . "\x01" . "\x00\x00\x00\x00" . "\x00\x01" . $param
+            . "\x00\x00\x00\x03GET" . "\x00\x00\x00\x01/" . "\x00\x00\x00\x00" . "\x00\x00\x00\x00";
+
+        self::assertSame(FrameError::InvalidParameter, self::errorOf(Codec::decodeRuntimeMessage($payload)));
+    }
+
+    public function testTheRequestIdComesBackUnchangedEvenAboveTheIntRange(): void
+    {
+        $payload = "\x01" . str_repeat("\xff", 8) . "\x00\x00\x00\x00" . "\x00\x00"
+            . "\x00\x00\x00\x03GET" . "\x00\x00\x00\x01/" . "\x00\x00\x00\x00" . "\x00\x00\x00\x00";
+        $request = self::valueOf(Codec::decodeRuntimeMessage($payload));
+        self::assertInstanceOf(RequestFrame::class, $request);
+
+        $frame = self::valueOf(Codec::encodeResponse($request->id, new ResponseFrame(200, [], '')));
+        self::assertSame(str_repeat("\xff", 8), substr($frame, 5, 8));
     }
 
     public function testDecodesAStop(): void
@@ -95,14 +136,15 @@ final class CodecTest extends TestCase
 
     public function testABogusHeaderCountEndsAtTheFirstMissingField(): void
     {
-        $payload = "\x01\x00\x00\x00\x03GET\x00\x00\x00\x01/\xff\xff\xff\xff";
+        $payload = "\x01" . str_repeat("\x00", 7) . "\x01" . "\x00\x00\x00\x00" . "\x00\x00"
+            . "\x00\x00\x00\x03GET\x00\x00\x00\x01/\xff\xff\xff\xff";
 
         self::assertSame(FrameError::Truncated, self::errorOf(Codec::decodeRuntimeMessage($payload)));
     }
 
     public function testEncodesAResponse(): void
     {
-        $frame = self::valueOf(Codec::encodeResponse(new ResponseFrame(201, [['a', '']], 'ok')));
+        $frame = self::valueOf(Codec::encodeResponse(7, new ResponseFrame(201, [['a', '']], 'ok')));
 
         self::assertSame(self::RESPONSE_FRAME, $frame);
     }
@@ -110,11 +152,12 @@ final class CodecTest extends TestCase
     public function testEncodesRepeatedHeadersAndBinaryBodiesUnchanged(): void
     {
         $frame = self::valueOf(Codec::encodeResponse(
+            1,
             new ResponseFrame(200, [['set-cookie', 'a=1'], ['set-cookie', "b=\xff"]], "\x00\x01"),
         ));
 
         self::assertSame(
-            "\x00\x00\x00\x37\x02\x00\xc8\x00\x00\x00\x02"
+            "\x00\x00\x00\x3f\x02\x00\x00\x00\x00\x00\x00\x00\x01\x00\xc8\x00\x00\x00\x02"
             . "\x00\x00\x00\x0aset-cookie\x00\x00\x00\x03a=1"
             . "\x00\x00\x00\x0aset-cookie\x00\x00\x00\x03b=\xff"
             . "\x00\x00\x00\x02\x00\x01",
@@ -138,7 +181,7 @@ final class CodecTest extends TestCase
     #[DataProvider('statuses')]
     public function testAcceptsOnlyStatusesFrom100To999(int $status, bool $accepted): void
     {
-        $result = Codec::encodeResponse(new ResponseFrame($status, [], ''));
+        $result = Codec::encodeResponse(1, new ResponseFrame($status, [], ''));
 
         self::assertSame($accepted, $result->isOk());
         if (!$accepted) {
@@ -150,13 +193,14 @@ final class CodecTest extends TestCase
     {
         $body = str_repeat('x', Codec::MAX_PAYLOAD);
 
-        self::assertSame(FrameError::TooLarge, self::errorOf(Codec::encodeResponse(new ResponseFrame(200, [], $body))));
+        self::assertSame(FrameError::TooLarge, self::errorOf(Codec::encodeResponse(1, new ResponseFrame(200, [], $body))));
     }
 
-    public function testTheReadyFrameCarriesTheProtocolVersion(): void
+    /** The ready payload of the Rust test ready_decodes_and_checks_the_version. */
+    public function testTheReadyFrameCarriesTheProtocolVersionAndTheBuild(): void
     {
-        self::assertSame(1, Codec::PROTOCOL_VERSION);
-        self::assertSame("\x00\x00\x00\x03\x03\x00\x01", Codec::readyFrame());
+        self::assertSame(2, Codec::PROTOCOL_VERSION);
+        self::assertSame("\x00\x00\x00\x09\x03\x00\x02\x00\x00\x00\x02b1", Codec::readyFrame('b1'));
     }
 
     public function testReadsBigEndianU32(): void

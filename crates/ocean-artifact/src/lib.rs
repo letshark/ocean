@@ -11,8 +11,8 @@
 //! portable (ADR-0017).
 
 use std::fmt;
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
@@ -57,15 +57,19 @@ pub enum Error {
     Invalid(PathBuf, String),
     /// The manifest has another format.
     Format {
+        /// The artifact directory.
+        dir: PathBuf,
         /// The format found in the manifest.
         found: u64,
     },
     /// The artifact was built by another version of Ocean.
     Version {
+        /// The artifact directory.
+        dir: PathBuf,
         /// The version that built it.
         built_by: String,
     },
-    /// The worker script is not a file in the artifact.
+    /// The worker script is missing or not a file.
     Worker(PathBuf),
 }
 
@@ -81,28 +85,30 @@ impl fmt::Display for Error {
             Self::Invalid(path, reason) => {
                 write!(f, "invalid artifact manifest {}: {reason}", path.display())
             }
-            Self::Format { found } if *found < FORMAT => write!(
+            Self::Format { dir, found } if *found < FORMAT => write!(
                 f,
-                "the artifact has format {found}, older than format {FORMAT} which this \
-                 version of Ocean reads; rebuild it with sea build"
+                "the artifact in {} has format {found}, older than format {FORMAT} which \
+                 this version of Ocean reads; rebuild it with sea build",
+                dir.display()
             ),
-            Self::Format { found } => write!(
+            Self::Format { dir, found } => write!(
                 f,
-                "the artifact has format {found}, newer than format {FORMAT} which this \
-                 version of Ocean reads; run it with the runtime of the Ocean that built it"
+                "the artifact in {} has format {found}, newer than format {FORMAT} which \
+                 this version of Ocean reads; run it with the runtime of the Ocean that \
+                 built it",
+                dir.display()
             ),
-            Self::Version { built_by } => write!(
+            Self::Version { dir, built_by } => write!(
                 f,
-                "the artifact was built by Ocean {built_by}, this is Ocean {OCEAN_VERSION}; \
-                 rebuild it with sea {OCEAN_VERSION}"
+                "the artifact in {} was built by Ocean {built_by}, this is Ocean \
+                 {OCEAN_VERSION}; rebuild it with sea {OCEAN_VERSION}",
+                dir.display()
             ),
-            Self::Worker(path) => {
-                write!(
-                    f,
-                    "the worker script {} is not in the artifact",
-                    path.display()
-                )
-            }
+            Self::Worker(path) => write!(
+                f,
+                "the worker script {} is missing or not a file",
+                path.display()
+            ),
         }
     }
 }
@@ -144,15 +150,15 @@ impl Artifact {
         };
         let format = fields
             .remove("format")
-            .ok_or_else(|| invalid("no format".to_owned()))?
+            .ok_or_else(|| invalid("no \"format\" field".to_owned()))?
             .as_u64()
-            .ok_or_else(|| invalid("the format is not a whole number".to_owned()))?;
+            .ok_or_else(|| invalid("the \"format\" field is not a whole number".to_owned()))?;
         if format != FORMAT {
-            return Err(Error::Format { found: format });
+            return Err(Error::Format { dir, found: format });
         }
         let built_by = string(&mut fields, "ocean").map_err(invalid)?;
         if built_by != OCEAN_VERSION {
-            return Err(Error::Version { built_by });
+            return Err(Error::Version { dir, built_by });
         }
         let worker = string(&mut fields, "worker").map_err(invalid)?;
         if let Some(name) = fields.keys().next() {
@@ -211,8 +217,15 @@ pub fn write(dir: &Path, manifest: &Manifest) -> Result<(), Error> {
     .map_err(|error| Error::Invalid(path.clone(), error.to_string()))?;
     text.push('\n');
 
+    // On disk before the rename, so the new name never points at a file
+    // whose contents a crash could still lose.
     let partial = dir.join(format!("{MANIFEST_FILE}.partial"));
-    let written = fs::write(&partial, text).and_then(|()| fs::rename(&partial, &path));
+    let written = File::create(&partial)
+        .and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&partial, &path));
     written.map_err(|error| {
         let _ = fs::remove_file(&partial);
         Error::Io(path, error)
@@ -223,14 +236,19 @@ pub fn write(dir: &Path, manifest: &Manifest) -> Result<(), Error> {
 fn string(fields: &mut Map<String, Value>, name: &str) -> Result<String, String> {
     match fields.remove(name) {
         Some(Value::String(value)) => Ok(value),
-        Some(_) => Err(format!("{name} is not a string")),
-        None => Err(format!("no {name}")),
+        Some(_) => Err(format!("the {name:?} field is not a string")),
+        None => Err(format!("no {name:?} field")),
     }
 }
 
 /// `relative`, a path with `/` between names, joined to `dir`. Refused when
 /// it could leave `dir` or means different things on different platforms:
 /// empty, absolute, with an empty, `.` or `..` name, or with `\` or `:`.
+///
+/// The check is on the path as written, which catches a wrong manifest. A
+/// symbolic link in the artifact is followed wherever it points: the
+/// artifact names generated files and is not a sandbox, since its worker
+/// script loads the application from outside it anyway.
 fn inside(dir: &Path, relative: &str) -> Result<PathBuf, String> {
     let names: Vec<&str> = relative.split('/').collect();
     let portable = !relative.contains(['\\', ':', '\0'])
@@ -354,20 +372,25 @@ mod tests {
         dir.file("worker.php");
 
         dir.manifest(r#"{"format": 0, "routes": "an older layout"}"#);
+        let at = dir.0.display();
         assert_eq!(
             error(&dir),
-            "the artifact has format 0, older than format 1 which this version of Ocean \
-             reads; rebuild it with sea build"
+            format!(
+                "the artifact in {at} has format 0, older than format 1 which this version \
+                 of Ocean reads; rebuild it with sea build"
+            )
         );
         dir.manifest(r#"{"format": 2}"#);
-        assert!(error(&dir).contains("format 2, newer than format 1"));
+        assert!(error(&dir).contains(&format!(
+            "the artifact in {at} has format 2, newer than format 1"
+        )));
 
         dir.manifest(r#"{"format": 1, "ocean": "0.0.9", "worker": 7}"#);
         assert_eq!(
             error(&dir),
             format!(
-                "the artifact was built by Ocean 0.0.9, this is Ocean {OCEAN_VERSION}; \
-                 rebuild it with sea {OCEAN_VERSION}"
+                "the artifact in {at} was built by Ocean 0.0.9, this is Ocean \
+                 {OCEAN_VERSION}; rebuild it with sea {OCEAN_VERSION}"
             )
         );
     }
@@ -380,20 +403,24 @@ mod tests {
         for (text, reason) in [
             ("{\"format\": 1,".to_owned(), "EOF while parsing"),
             ("[1]".to_owned(), "not a JSON object"),
-            ("{}".to_owned(), "no format"),
+            ("{}".to_owned(), "no \"format\" field"),
             (
                 r#"{"format": "1"}"#.to_owned(),
-                "the format is not a whole number",
+                "the \"format\" field is not a whole number",
             ),
             (
                 r#"{"format": 1.0}"#.to_owned(),
-                "the format is not a whole number",
+                "the \"format\" field is not a whole number",
             ),
-            (r#"{"format": 1}"#.to_owned(), "no ocean"),
-            (format!("{{{current}}}"), "no worker"),
+            (r#"{"format": 1}"#.to_owned(), "no \"ocean\" field"),
+            (
+                r#"{"format": 1, "ocean": 5}"#.to_owned(),
+                "the \"ocean\" field is not a string",
+            ),
+            (format!("{{{current}}}"), "no \"worker\" field"),
             (
                 format!(r#"{{{current}, "worker": true}}"#),
-                "worker is not a string",
+                "the \"worker\" field is not a string",
             ),
             (
                 format!(r#"{{{current}, "worker": "worker.php", "extra": 1}}"#),
@@ -462,10 +489,30 @@ mod tests {
             assert_eq!(
                 error(&dir),
                 format!(
-                    "the worker script {} is not in the artifact",
+                    "the worker script {} is missing or not a file",
                     dir.0.join(worker).display()
                 )
             );
         }
+    }
+
+    /// The path check is on the path as written; a link is followed (see
+    /// `inside`).
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_in_the_artifact_is_followed() {
+        let dir = TempDir::new();
+        let outside = TempDir::new();
+        outside.file("app.php");
+        std::os::unix::fs::symlink(outside.0.join("app.php"), dir.0.join("worker.php"))
+            .expect("a link");
+        let manifest = Manifest {
+            worker: "worker.php".to_owned(),
+        };
+        write(&dir.0, &manifest).expect("written");
+        assert_eq!(
+            Artifact::load(&dir.0).expect("loaded").manifest(),
+            &manifest
+        );
     }
 }

@@ -14,12 +14,14 @@ use ocean_artifact::{MANIFEST_FILE, OCEAN_VERSION};
 use tokio::process::Command;
 
 /// Runs the binary on `artifact` and returns the "cannot load the
-/// artifact" error it exits with.
+/// artifact" error it exits with. A runtime that starts instead is killed
+/// when the time limit drops it.
 async fn refused(artifact: &Artifact) -> String {
     let output = tokio::time::timeout(
         Duration::from_secs(15),
         Command::new(BIN)
             .args(["--listen=127.0.0.1:0", "--workers=1", &artifact.arg()])
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -53,18 +55,21 @@ async fn an_invalid_artifact_fails_the_start_with_exit_code_1() {
 
     let artifact = Artifact::running("test-worker.php");
     let manifest = artifact.dir.join(MANIFEST_FILE);
+    let at = artifact.dir.display();
     for (text, starts_with) in [
         (
             r#"{"format": 0}"#.to_owned(),
-            "the artifact has format 0, older than format 1 ".to_owned(),
+            format!("the artifact in {at} has format 0, older than format 1 "),
         ),
         (
             r#"{"format": 2}"#.to_owned(),
-            "the artifact has format 2, newer than format 1 ".to_owned(),
+            format!("the artifact in {at} has format 2, newer than format 1 "),
         ),
         (
             r#"{"format": 1, "ocean": "0.0.9", "worker": "worker.php"}"#.to_owned(),
-            format!("the artifact was built by Ocean 0.0.9, this is Ocean {OCEAN_VERSION}; "),
+            format!(
+                "the artifact in {at} was built by Ocean 0.0.9, this is Ocean {OCEAN_VERSION}; "
+            ),
         ),
         (
             "{".to_owned(),
@@ -77,7 +82,7 @@ async fn an_invalid_artifact_fails_the_start_with_exit_code_1() {
         (
             format!(r#"{{"format": 1, "ocean": "{OCEAN_VERSION}", "worker": "gone.php"}}"#),
             format!(
-                "the worker script {} is not in the artifact",
+                "the worker script {} is missing or not a file",
                 artifact.dir.join("gone.php").display()
             ),
         ),

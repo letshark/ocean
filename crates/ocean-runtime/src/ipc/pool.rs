@@ -59,9 +59,18 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default for [`PoolOptions::boot_timeout`].
 pub const DEFAULT_BOOT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Pause between attempts to replace a worker that cannot be started, so a
-/// broken worker script does not become a crash loop.
+/// First pause between attempts to replace a worker that cannot be
+/// started; it doubles after each failed attempt, up to
+/// [`MAX_RESPAWN_BACKOFF`], so a broken worker script costs neither a crash
+/// loop nor a flood of log lines.
 const RESPAWN_BACKOFF: Duration = Duration::from_millis(500);
+
+/// Longest pause between attempts to replace a worker.
+const MAX_RESPAWN_BACKOFF: Duration = Duration::from_secs(30);
+
+/// How often a request waiting for a worker checks whether workers still
+/// boot at all.
+const BOOT_CHECK: Duration = Duration::from_millis(250);
 
 /// Attempts for a request whose worker was found dead before it read it.
 const MAX_ATTEMPTS: usize = 3;
@@ -188,8 +197,7 @@ impl fmt::Display for BootError {
             Self::UnexpectedResponse => f.write_str("it sent a response before reporting ready"),
             Self::OtherBuild { expected, found } => write!(
                 f,
-                "it loaded build {}, the runtime serves build {}; the artifact changed \
-                 under the runtime: restart it to serve the new build",
+                "it loaded build {}, the runtime serves build {}",
                 String::from_utf8_lossy(found),
                 String::from_utf8_lossy(expected)
             ),
@@ -217,6 +225,9 @@ pub enum PoolError {
     OtherRequest { expected: u64, found: u64 },
     /// The worker did not answer within the request timeout.
     Timeout,
+    /// No worker became free within the request timeout, or none is left
+    /// and replacements fail to boot.
+    NoWorker,
     /// The pool is shutting down.
     Closed,
 }
@@ -234,6 +245,7 @@ impl fmt::Display for PoolError {
                 write!(f, "worker answered request {found} instead of {expected}")
             }
             Self::Timeout => f.write_str("worker did not answer within the request timeout"),
+            Self::NoWorker => f.write_str("no PHP worker is ready"),
             Self::Closed => f.write_str("worker pool is shutting down"),
         }
     }
@@ -540,6 +552,8 @@ pub struct Pool {
     /// Workers that sent their ready frame and have not ended.
     admitted: AtomicUsize,
     restarts: Mutex<RestartStats>,
+    /// Set while replacements fail to boot; cleared when one succeeds.
+    boot_failing: AtomicBool,
 }
 
 impl Pool {
@@ -563,6 +577,7 @@ impl Pool {
             available: Semaphore::new(0),
             admitted: AtomicUsize::new(0),
             restarts: Mutex::new(RestartStats::default()),
+            boot_failing: AtomicBool::new(false),
         });
 
         let mut boots = JoinSet::new();
@@ -651,13 +666,24 @@ impl Pool {
     }
 
     /// Takes an idle worker whose process is still running.
+    ///
+    /// Waits at most the request timeout. When no worker is left and
+    /// replacements fail to boot, it gives up at once: waiting would only
+    /// hold the client until the timeout.
     async fn take_live(&self) -> Result<Worker, PoolError> {
+        let deadline = Instant::now() + self.options.request_timeout;
         loop {
-            let permit = self
-                .available
-                .acquire()
-                .await
-                .map_err(|_| PoolError::Closed)?;
+            if self.admitted() == 0 && self.boot_failing.load(Ordering::Acquire) {
+                return Err(PoolError::NoWorker);
+            }
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(BOOT_CHECK);
+            let permit = match tokio::time::timeout(wait, self.available.acquire()).await {
+                Ok(permit) => permit.map_err(|_| PoolError::Closed)?,
+                Err(_) if Instant::now() >= deadline => return Err(PoolError::NoWorker),
+                Err(_) => continue,
+            };
             permit.forget();
             // The entry may have been removed by a watcher after the permit
             // was granted; the permit is then spent and we wait again.
@@ -727,12 +753,14 @@ impl Pool {
     /// through that recursive future type.
     fn replace(self: Arc<Self>, pid: u32, lost_at: Instant) -> BoxFuture {
         Box::pin(async move {
+            let mut backoff = RESPAWN_BACKOFF;
             loop {
                 if self.available.is_closed() {
                     return;
                 }
                 match Worker::spawn(&self).await {
                     Ok(worker) => {
+                        self.boot_failing.store(false, Ordering::Release);
                         let took = lost_at.elapsed();
                         info!(
                             worker = pid,
@@ -750,13 +778,20 @@ impl Pool {
                         return;
                     }
                     Err(error) => {
-                        error!(
-                            worker = pid,
-                            %error,
-                            retry_in = ?RESPAWN_BACKOFF,
-                            "cannot replace the worker"
-                        );
-                        tokio::time::sleep(RESPAWN_BACKOFF).await;
+                        self.boot_failing.store(true, Ordering::Release);
+                        if let PoolError::Boot(BootError::OtherBuild { .. }) = error {
+                            error!(
+                                worker = pid,
+                                %error,
+                                retry_in = ?backoff,
+                                hint = "the artifact changed under the running runtime: restart it to serve the new build",
+                                "cannot replace the worker"
+                            );
+                        } else {
+                            error!(worker = pid, %error, retry_in = ?backoff, "cannot replace the worker");
+                        }
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(MAX_RESPAWN_BACKOFF);
                     }
                 }
             }
@@ -895,9 +930,9 @@ mod tests {
                 found: Bytes::from_static(b"b1"),
             })
             .to_string(),
-            "PHP worker did not boot: it loaded build b1, the runtime serves build b2; the \
-             artifact changed under the runtime: restart it to serve the new build"
+            "PHP worker did not boot: it loaded build b1, the runtime serves build b2"
         );
+        assert_eq!(PoolError::NoWorker.to_string(), "no PHP worker is ready");
         assert_eq!(
             PoolError::OtherRequest {
                 expected: 7,

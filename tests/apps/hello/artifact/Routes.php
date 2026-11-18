@@ -8,6 +8,12 @@ declare(strict_types=1);
 // list: each route calls its Action's __invoke with the route's parameters
 // in path order. No reflection, no lookup by name: the build resolved
 // every class.
+//
+// Each arm states the parameter types its Action takes, and the request's
+// parameters must be exactly those: a manifest and a handler that were not
+// built together fail loudly instead of reaching the wrong Action. (Two
+// routes with the same types swapped still match; the build id, derived
+// from the table by `sea build`, is what rules that out.)
 
 namespace Ocean\Artifact;
 
@@ -25,31 +31,39 @@ final readonly class Routes implements RequestHandler
 
     public function handle(RequestFrame $request): ResponseFrame
     {
-        $params = $request->params;
-
         return match ($request->route) {
-            0 => (new Hello())(),
-            1, 2 => (new ShowOrder())(self::int($params, 0)),
-            3 => (new ShowTagPage())(self::string($params, 0), self::int($params, 1)),
-            // The runtime refuses a worker of another build, so this means
-            // the manifest and this file were not built together.
-            default => throw new \LogicException("route {$request->route} is not in build " . self::BUILD),
+            0 => (new Hello())(...self::params($request, Hello::class, [])),
+            1, 2 => (new ShowOrder())(...self::params($request, ShowOrder::class, ['int'])),
+            3 => (new ShowTagPage())(...self::params($request, ShowTagPage::class, ['string', 'int'])),
+            default => throw new \LogicException(\sprintf(
+                'route %d is not in build %s: the manifest and Routes.php are not from the same build',
+                $request->route,
+                self::BUILD,
+            )),
         };
     }
 
-    /** @param list<int|string> $params */
-    private static function int(array $params, int $at): int
+    /**
+     * The request's parameters, when their types are exactly $types.
+     *
+     * @param class-string           $action
+     * @param list<'int'|'string'>   $types
+     *
+     * @return list<int|string>
+     */
+    private static function params(RequestFrame $request, string $action, array $types): array
     {
-        $value = $params[$at] ?? null;
+        $got = array_map(get_debug_type(...), $request->params);
+        if ($got !== $types) {
+            throw new \LogicException(\sprintf(
+                'route %d calls %s(%s) but the request has (%s): the manifest and Routes.php are not from the same build',
+                $request->route,
+                $action,
+                implode(', ', $types),
+                implode(', ', $got),
+            ));
+        }
 
-        return \is_int($value) ? $value : throw new \LogicException("parameter {$at} is not an int");
-    }
-
-    /** @param list<int|string> $params */
-    private static function string(array $params, int $at): string
-    {
-        $value = $params[$at] ?? null;
-
-        return \is_string($value) ? $value : throw new \LogicException("parameter {$at} is not a string");
+        return $request->params;
     }
 }

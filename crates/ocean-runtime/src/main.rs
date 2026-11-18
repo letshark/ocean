@@ -8,7 +8,9 @@ use bytes::Bytes;
 use ocean_artifact::Artifact;
 use ocean_runtime::config::{Command, Config, USAGE, WorkerConfig};
 use ocean_runtime::http::{self, App, Drain};
-use ocean_runtime::ipc::pool::{DEFAULT_STOP_TIMEOUT, Pool, PoolOptions, WorkerCommand};
+use ocean_runtime::ipc::pool::{
+    BootError, DEFAULT_STOP_TIMEOUT, Pool, PoolError, PoolOptions, WorkerCommand,
+};
 use ocean_runtime::router::Router;
 use ocean_runtime::{log, tls};
 use tokio::net::TcpListener;
@@ -161,6 +163,17 @@ async fn start_pool(artifact: &Artifact, workers: &WorkerConfig) -> Option<Arc<P
                 "PHP workers ready"
             );
             Some(pool)
+        }
+        Err(error @ PoolError::Boot(BootError::OtherBuild { .. })) => {
+            // At the start nothing changed under the runtime: the artifact
+            // itself does not hold together.
+            error!(
+                %script,
+                %error,
+                hint = "the artifact's manifest and its worker code come from different builds: rebuild the artifact",
+                "cannot start the PHP workers"
+            );
+            None
         }
         Err(error) => {
             error!(%script, %error, "cannot start the PHP workers");

@@ -51,13 +51,26 @@ final class RouteTest extends TestCase
     {
         $routes = new Routes();
 
-        foreach ([[4, []], [1, ['42']], [3, [3, 'café']], [1, []]] as [$route, $params]) {
+        // An unknown id; a type, a count or an order the Action does not
+        // take, including an extra parameter for an Action that takes none,
+        // as a swapped table sends it.
+        foreach ([[4, []], [1, ['42']], [3, [3, 'café']], [1, []], [1, [1, 2]], [0, [42]]] as [$route, $params]) {
             try {
                 $routes->handle(self::request($route, $params));
                 self::fail("route {$route} was answered");
-            } catch (\LogicException) {
-                self::addToAssertionCount(1);
+            } catch (\LogicException $error) {
+                self::assertStringEndsWith(': the manifest and Routes.php are not from the same build', $error->getMessage());
             }
+        }
+
+        try {
+            $routes->handle(self::request(3, [42, 'x']));
+            self::fail('route 3 was answered');
+        } catch (\LogicException $error) {
+            self::assertStringStartsWith(
+                'route 3 calls Ocean\TestApps\Hello\Tags\ShowTagPage(string, int) but the request has (int, string)',
+                $error->getMessage(),
+            );
         }
     }
 

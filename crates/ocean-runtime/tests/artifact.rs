@@ -179,8 +179,15 @@ async fn a_worker_of_another_build_fails_the_start() {
     assert_eq!(failure.len(), 1, "{stderr}");
     assert_eq!(
         failure[0]["error"],
-        "PHP worker did not boot: it loaded build other, the runtime serves build test; the \
-         artifact changed under the runtime: restart it to serve the new build",
+        "PHP worker did not boot: it loaded build other, the runtime serves build test",
+        "{stderr}"
+    );
+    // At the start nothing changed under the runtime: the artifact does not
+    // hold together.
+    assert_eq!(
+        failure[0]["hint"],
+        "the artifact's manifest and its worker code come from different builds: rebuild the \
+         artifact",
         "{stderr}"
     );
     assert!(!logged(&stderr, "listening"), "{stderr}");

@@ -13,7 +13,8 @@
 //! is matched.
 //!
 //! A worker's failure is the client's `502`, its timeout `504`, and a pool
-//! that is shutting down `503`. Request bodies over [`MAX_BODY`] get `413`.
+//! that is shutting down, or has no worker ready within the request
+//! timeout, `503`. Request bodies over [`MAX_BODY`] get `413`.
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -288,6 +289,10 @@ async fn php(
             error!(request = id, %method, %uri, %reason, "invalid response from a worker, answering 502");
             text(StatusCode::BAD_GATEWAY, "Bad Gateway\n")
         }),
+        Err(PoolError::NoWorker) => {
+            warn!(request = id, %method, %uri, "no PHP worker is ready, answering 503");
+            text(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable\n")
+        }
         Err(PoolError::Closed) => text(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable\n"),
         Err(PoolError::Timeout) => {
             error!(request = id, %method, %uri, "the worker timed out, answering 504");

@@ -76,14 +76,37 @@ async fn an_invalid_artifact_fails_the_start_with_exit_code_1() {
             format!("invalid artifact manifest {}: ", manifest.display()),
         ),
         (
-            format!(r#"{{"format": 1, "ocean": "{OCEAN_VERSION}", "worker": "../worker.php"}}"#),
-            format!("invalid artifact manifest {}: ", manifest.display()),
+            format!(
+                r#"{{"format": 1, "ocean": "{OCEAN_VERSION}", "worker": "../worker.php", "routes": []}}"#
+            ),
+            format!(
+                "invalid artifact manifest {}: the worker \"../worker.php\" is not a path inside",
+                manifest.display()
+            ),
         ),
         (
-            format!(r#"{{"format": 1, "ocean": "{OCEAN_VERSION}", "worker": "gone.php"}}"#),
+            format!(
+                r#"{{"format": 1, "ocean": "{OCEAN_VERSION}", "worker": "gone.php", "routes": []}}"#
+            ),
             format!(
                 "the worker script {} is missing or not a file",
                 artifact.dir.join("gone.php").display()
+            ),
+        ),
+        (
+            format!(r#"{{"format": 1, "ocean": "{OCEAN_VERSION}", "worker": "worker.php"}}"#),
+            format!(
+                "invalid artifact manifest {}: no \"routes\" field",
+                manifest.display()
+            ),
+        ),
+        (
+            format!(
+                r#"{{"format": 1, "ocean": "{OCEAN_VERSION}", "worker": "worker.php", "routes": [{{"method": "GET", "path": "/healthz", "action": "App\\Health"}}]}}"#
+            ),
+            format!(
+                "invalid artifact manifest {}: route 0: the path /healthz is answered by the runtime",
+                manifest.display()
             ),
         ),
     ] {

@@ -10,7 +10,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use ocean_artifact::Manifest;
+use ocean_artifact::{Manifest, Route};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -38,7 +38,8 @@ impl Artifact {
     }
 
     /// An artifact whose worker script, `worker.php`, runs `fixture` from
-    /// `tests/fixtures/`: it stands in for the script `sea build` will
+    /// `tests/fixtures/`, with a route for each path the fixture answers
+    /// ([`fixture_routes`]): it stands in for what `sea build` will
     /// generate.
     pub fn running(fixture: &str) -> Self {
         Self::running_after("", fixture)
@@ -47,6 +48,12 @@ impl Artifact {
     /// Like [`Self::running`], with the PHP statements `prelude` run
     /// first.
     pub fn running_after(prelude: &str, fixture: &str) -> Self {
+        Self::with_routes(prelude, fixture, fixture_routes(fixture))
+    }
+
+    /// Like [`Self::running_after`], with these routes, as
+    /// `(method, path)`.
+    pub fn with_routes(prelude: &str, fixture: &str, routes: &[(&str, &str)]) -> Self {
         let artifact = Self::empty();
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures")
@@ -65,6 +72,12 @@ impl Artifact {
             &artifact.dir,
             &Manifest {
                 worker: "worker.php".to_owned(),
+                routes: routes
+                    .iter()
+                    .map(|(method, path)| {
+                        Route::new(method, path, "Ocean\\Tests\\Fixture").expect("a valid route")
+                    })
+                    .collect(),
             },
         )
         .expect("manifest written");
@@ -79,6 +92,32 @@ impl Artifact {
 impl Drop for Artifact {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The routes a fixture answers, as its header comment lists them.
+pub fn fixture_routes(fixture: &str) -> &'static [(&'static str, &'static str)] {
+    match fixture {
+        "test-worker.php" => &[
+            ("GET", "/hello"),
+            ("POST", "/echo"),
+            ("GET", "/pid"),
+            ("GET", "/crash"),
+            ("GET", "/sleep"),
+            ("GET", "/grow"),
+            ("GET", "/raw"),
+            ("GET", "/quit"),
+            ("GET", "/orders/{id:int}"),
+        ],
+        "app-worker.php" => &[
+            ("GET", "/hello"),
+            ("GET", "/pid"),
+            ("GET", "/noisy"),
+            ("GET", "/throw"),
+            ("GET", "/bad-status"),
+            ("GET", "/fatal"),
+        ],
+        _ => &[],
     }
 }
 

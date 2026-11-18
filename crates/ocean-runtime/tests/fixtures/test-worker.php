@@ -13,7 +13,8 @@ declare(strict_types=1);
 // worker kills itself after reading the request), /sleep?ms=N, /grow?mb=N
 // (keeps N MiB allocated, to cross a memory limit), /raw?status=N (answers
 // with that status and a header PHP must not set: transfer-encoding),
-// /quit (answers, then the worker exits with 0 on its own).
+// /quit (answers, then the worker exits with 0 on its own), /orders/N
+// (answers "order N").
 
 require \dirname(__DIR__, 4) . '/vendor/autoload.php';
 
@@ -71,6 +72,9 @@ function respond(RequestFrame $request): ResponseFrame
 {
     $path = strtok($request->target, '?');
     parse_str((string) parse_url($request->target, \PHP_URL_QUERY), $query);
+    if (\is_string($path) && str_starts_with($path, '/orders/')) {
+        return new ResponseFrame(200, [], 'order ' . substr($path, \strlen('/orders/')));
+    }
 
     return match ($path) {
         '/hello' => new ResponseFrame(200, [['content-type', 'text/plain; charset=utf-8']], 'Hello, World!'),

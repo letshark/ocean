@@ -4,11 +4,14 @@
 //!
 //! The runtime refuses an artifact it cannot read, of another format, or
 //! built by another version of Ocean (plan gate 1), so it never serves
-//! code the build did not check. The route table and the container join
-//! the manifest with the steps that compile them.
+//! code the build did not check. The manifest names the worker script and
+//! holds the route table ([`route`]); the container joins it with the step
+//! that compiles it.
 //!
 //! This crate is shared by `sea`, which also runs on Windows, so it stays
 //! portable (ADR-0017).
+
+pub mod route;
 
 use std::fmt;
 use std::fs::{self, File};
@@ -16,6 +19,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
+
+pub use route::{ParamKind, Route, Segment};
 
 /// The manifest's format. Once v0.1.0 is released, any change to the
 /// manifest raises it; until then the format is still being written and
@@ -36,6 +41,9 @@ pub struct Manifest {
     /// The PHP script each worker runs: a path inside the artifact
     /// directory, with `/` between names on every platform.
     pub worker: String,
+    /// The routes PHP answers; a route's id is its index. Any other request
+    /// gets 404 or 405 from the runtime.
+    pub routes: Vec<Route>,
 }
 
 /// A loaded artifact: its directory and its checked manifest.
@@ -125,8 +133,8 @@ impl std::error::Error for Error {
 impl Artifact {
     /// Reads and checks the artifact in `dir`: the manifest's format first,
     /// so an artifact of another format is named as such even when its
-    /// fields differ, then the Ocean version, the fields, and that the
-    /// worker script is a file in the directory.
+    /// fields differ, then the Ocean version, the fields, the routes, and
+    /// that the worker script is a file in the directory.
     ///
     /// # Errors
     ///
@@ -161,17 +169,19 @@ impl Artifact {
             return Err(Error::Version { dir, built_by });
         }
         let worker = string(&mut fields, "worker").map_err(invalid)?;
+        let routes = routes(fields.remove("routes")).map_err(invalid)?;
         if let Some(name) = fields.keys().next() {
             return Err(invalid(format!("unknown field {name:?}")));
         }
 
         let worker_script = inside(&dir, &worker).map_err(invalid)?;
+        route::check_table(&routes).map_err(invalid)?;
         if !worker_script.is_file() {
             return Err(Error::Worker(worker_script));
         }
         Ok(Self {
             dir,
-            manifest: Manifest { worker },
+            manifest: Manifest { worker, routes },
             worker_script,
         })
     }
@@ -204,14 +214,31 @@ impl Artifact {
 ///
 /// # Errors
 ///
-/// [`Error::Invalid`] for a worker path that is not inside the artifact,
-/// [`Error::Io`] when the file cannot be written.
+/// [`Error::Invalid`] for a worker path that is not inside the artifact or
+/// two routes for the same requests, [`Error::Io`] when the file cannot be
+/// written.
 pub fn write(dir: &Path, manifest: &Manifest) -> Result<(), Error> {
     let path = dir.join(MANIFEST_FILE);
-    inside(dir, &manifest.worker).map_err(|reason| Error::Invalid(path.clone(), reason))?;
+    let invalid = |reason: String| Error::Invalid(path.clone(), reason);
+    inside(dir, &manifest.worker).map_err(invalid)?;
+    route::check_table(&manifest.routes).map_err(invalid)?;
+    let routes: Vec<Value> = manifest
+        .routes
+        .iter()
+        .map(|route| {
+            json!({
+                "action": route.action(),
+                "method": route.method(),
+                "path": route.path(),
+            })
+        })
+        .collect();
+    // Keys in alphabetical order, which is also how serde_json sorts them,
+    // so the file reads the same with or without its preserve_order.
     let mut text = serde_json::to_string_pretty(&json!({
         "format": FORMAT,
         "ocean": OCEAN_VERSION,
+        "routes": routes,
         "worker": manifest.worker,
     }))
     .map_err(|error| Error::Invalid(path.clone(), error.to_string()))?;
@@ -230,6 +257,33 @@ pub fn write(dir: &Path, manifest: &Manifest) -> Result<(), Error> {
         let _ = fs::remove_file(&partial);
         Error::Io(path, error)
     })
+}
+
+/// The `routes` field: a list of objects with exactly a `method`, a `path`
+/// and an `action`, each a valid [`Route`].
+fn routes(field: Option<Value>) -> Result<Vec<Route>, String> {
+    let Some(field) = field else {
+        return Err("no \"routes\" field".to_owned());
+    };
+    let Value::Array(entries) = field else {
+        return Err("the \"routes\" field is not a list".to_owned());
+    };
+    entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let Value::Object(mut fields) = entry else {
+                return Err(format!("route {index} is not an object"));
+            };
+            let mut take =
+                |name| string(&mut fields, name).map_err(|e| format!("route {index}: {e}"));
+            let (method, path, action) = (take("method")?, take("path")?, take("action")?);
+            if let Some(name) = fields.keys().next() {
+                return Err(format!("route {index}: unknown field {name:?}"));
+            }
+            Route::new(&method, &path, &action).map_err(|reason| format!("route {index}: {reason}"))
+        })
+        .collect()
 }
 
 /// Takes the string field `name` out of `fields`.
@@ -311,12 +365,24 @@ mod tests {
             .to_string()
     }
 
+    /// A manifest without routes.
+    fn worker(path: &str) -> Manifest {
+        Manifest {
+            worker: path.to_owned(),
+            routes: Vec::new(),
+        }
+    }
+
     #[test]
     fn writes_then_loads() {
         let dir = TempDir::new();
         dir.file("php/worker.php");
         let manifest = Manifest {
             worker: "php/worker.php".to_owned(),
+            routes: vec![
+                Route::new("GET", "/orders/{id:int}", "App\\Orders\\ShowOrder").expect("valid"),
+                Route::new("POST", "/orders", "App\\Orders\\PlaceOrder").expect("valid"),
+            ],
         };
         write(&dir.0, &manifest).expect("written");
 
@@ -325,8 +391,24 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "{{\n  \"format\": 1,\n  \"ocean\": \"{OCEAN_VERSION}\",\n  \
-                 \"worker\": \"php/worker.php\"\n}}\n"
+                r#"{{
+  "format": 1,
+  "ocean": "{OCEAN_VERSION}",
+  "routes": [
+    {{
+      "action": "App\\Orders\\ShowOrder",
+      "method": "GET",
+      "path": "/orders/{{id:int}}"
+    }},
+    {{
+      "action": "App\\Orders\\PlaceOrder",
+      "method": "POST",
+      "path": "/orders"
+    }}
+  ],
+  "worker": "php/worker.php"
+}}
+"#
             )
         );
         let names: Vec<_> = fs::read_dir(&dir.0)
@@ -345,9 +427,7 @@ mod tests {
 
         // Written again over the old one.
         dir.file("other.php");
-        let other = Manifest {
-            worker: "other.php".to_owned(),
-        };
+        let other = worker("other.php");
         write(&dir.0, &other).expect("rewritten");
         assert_eq!(Artifact::load(&dir.0).expect("loaded").manifest(), &other);
     }
@@ -423,7 +503,43 @@ mod tests {
                 "the \"worker\" field is not a string",
             ),
             (
-                format!(r#"{{{current}, "worker": "worker.php", "extra": 1}}"#),
+                format!(r#"{{{current}, "worker": "worker.php"}}"#),
+                "no \"routes\" field",
+            ),
+            (
+                format!(r#"{{{current}, "worker": "worker.php", "routes": {{}}}}"#),
+                "the \"routes\" field is not a list",
+            ),
+            (
+                format!(r#"{{{current}, "worker": "worker.php", "routes": [[]]}}"#),
+                "route 0 is not an object",
+            ),
+            (
+                format!(
+                    r#"{{{current}, "worker": "worker.php", "routes": [{{"method": "GET"}}]}}"#
+                ),
+                "route 0: no \"path\" field",
+            ),
+            (
+                format!(
+                    r#"{{{current}, "worker": "worker.php", "routes": [{{"method": "GET", "path": "/", "action": "A", "name": "home"}}]}}"#
+                ),
+                "route 0: unknown field \"name\"",
+            ),
+            (
+                format!(
+                    r#"{{{current}, "worker": "worker.php", "routes": [{{"method": "GET", "path": "/", "action": "A"}}, {{"method": "GET", "path": "x", "action": "A"}}]}}"#
+                ),
+                "route 1: the path \"x\" does not start with /",
+            ),
+            (
+                format!(
+                    r#"{{{current}, "worker": "worker.php", "routes": [{{"method": "GET", "path": "/{{a}}", "action": "A"}}, {{"method": "GET", "path": "/{{b}}", "action": "B"}}]}}"#
+                ),
+                "route 1 (GET /{b}) answers the same requests as route 0 (GET /{a})",
+            ),
+            (
+                format!(r#"{{{current}, "worker": "worker.php", "routes": [], "extra": 1}}"#),
                 "unknown field \"extra\"",
             ),
         ] {
@@ -454,17 +570,17 @@ mod tests {
             "C:worker.php",
             "worker.php\0",
         ] {
-            let manifest = Manifest {
-                worker: worker.to_owned(),
-            };
-            let written = write(&dir.0, &manifest).expect_err(worker).to_string();
+            let written = write(&dir.0, &self::worker(worker))
+                .expect_err(worker)
+                .to_string();
             assert!(
                 written.contains("is not a path inside the artifact"),
                 "{written}"
             );
 
             dir.manifest(
-                &json!({ "format": 1, "ocean": OCEAN_VERSION, "worker": worker }).to_string(),
+                &json!({ "format": 1, "ocean": OCEAN_VERSION, "worker": worker, "routes": [] })
+                    .to_string(),
             );
             let loaded = error(&dir);
             assert!(
@@ -479,13 +595,7 @@ mod tests {
         let dir = TempDir::new();
         fs::create_dir(dir.0.join("php")).expect("a directory");
         for worker in ["worker.php", "php"] {
-            write(
-                &dir.0,
-                &Manifest {
-                    worker: worker.to_owned(),
-                },
-            )
-            .expect("written");
+            write(&dir.0, &self::worker(worker)).expect("written");
             assert_eq!(
                 error(&dir),
                 format!(
@@ -506,13 +616,24 @@ mod tests {
         outside.file("app.php");
         std::os::unix::fs::symlink(outside.0.join("app.php"), dir.0.join("worker.php"))
             .expect("a link");
-        let manifest = Manifest {
-            worker: "worker.php".to_owned(),
-        };
+        let manifest = worker("worker.php");
         write(&dir.0, &manifest).expect("written");
         assert_eq!(
             Artifact::load(&dir.0).expect("loaded").manifest(),
             &manifest
         );
+    }
+
+    #[test]
+    fn two_routes_for_the_same_requests_are_not_written() {
+        let dir = TempDir::new();
+        let route = |path| Route::new("GET", path, "A").expect("valid");
+        let manifest = Manifest {
+            worker: "worker.php".to_owned(),
+            routes: vec![route("/{a:int}"), route("/{b:int}")],
+        };
+        let error = write(&dir.0, &manifest).expect_err("refused").to_string();
+        assert!(error.contains("answers the same requests"), "{error}");
+        assert!(!dir.0.join(MANIFEST_FILE).exists());
     }
 }

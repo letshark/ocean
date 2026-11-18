@@ -10,4 +10,5 @@ pub mod config;
 pub mod http;
 pub mod ipc;
 pub mod log;
+pub mod router;
 pub mod tls;

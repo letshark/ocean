@@ -8,6 +8,7 @@ use ocean_artifact::Artifact;
 use ocean_runtime::config::{Command, Config, USAGE, WorkerConfig};
 use ocean_runtime::http::{self, App, Drain};
 use ocean_runtime::ipc::pool::{DEFAULT_STOP_TIMEOUT, Pool, PoolOptions, WorkerCommand};
+use ocean_runtime::router::Router;
 use ocean_runtime::{log, tls};
 use tokio::net::TcpListener;
 use tokio::runtime::Builder;
@@ -89,6 +90,8 @@ fn serve(config: &Config) -> ExitCode {
             return ExitCode::FAILURE;
         };
 
+        let router = Arc::new(Router::new(&artifact.manifest().routes));
+
         let listener = match TcpListener::bind(config.listen).await {
             Ok(listener) => listener,
             Err(error) => {
@@ -108,7 +111,7 @@ fn serve(config: &Config) -> ExitCode {
 
         let drain = http::serve(
             listener,
-            App::new(Some(pool.clone())),
+            App::new(Some(pool.clone()), router),
             tls,
             config.drain_timeout,
             shutdown,
@@ -149,6 +152,7 @@ async fn start_pool(artifact: &Artifact, workers: &WorkerConfig) -> Option<Arc<P
                 workers = workers.count.get(),
                 artifact = %artifact.dir().display(),
                 %script,
+                routes = artifact.manifest().routes.len(),
                 "PHP workers ready"
             );
             Some(pool)

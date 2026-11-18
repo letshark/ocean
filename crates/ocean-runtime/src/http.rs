@@ -5,7 +5,12 @@
 //! | `GET`/`HEAD /healthz` | `200 ok`: the runtime is alive |
 //! | `GET`/`HEAD /readyz` | `200 ok` when at least one PHP worker is admitted (or none is configured), `503` otherwise |
 //! | any other method on those two | `405`, with `allow: GET, HEAD` |
-//! | anything else | a PHP worker, through the pool; `404` without workers |
+//! | a path and method a route names | a PHP worker, through the pool |
+//! | a path a route names, another method | `405`, with the `allow` header |
+//! | anything else | `404` |
+//!
+//! The routes come from the artifact; [`crate::router`] says how a request
+//! is matched.
 //!
 //! A worker's failure is the client's `502`, its timeout `504`, and a pool
 //! that is shutting down `503`. Request bodies over [`MAX_BODY`] get `413`.
@@ -31,6 +36,7 @@ use tracing::{debug, error, warn};
 
 use crate::ipc::frame;
 use crate::ipc::pool::{Pool, PoolError};
+use crate::router::{Found, Router};
 use crate::tls;
 
 /// Largest request body passed to PHP.
@@ -68,16 +74,18 @@ pub enum Drain {
     TimedOut,
 }
 
-/// What requests are served with: the PHP worker pool, if there is one.
+/// What requests are served with: the routes, and the PHP worker pool
+/// that answers them, if there is one.
 #[derive(Clone, Default)]
 pub struct App {
     pool: Option<Arc<Pool>>,
+    router: Arc<Router>,
 }
 
 impl App {
     #[must_use]
-    pub fn new(pool: Option<Arc<Pool>>) -> Self {
-        Self { pool }
+    pub fn new(pool: Option<Arc<Pool>>, router: Arc<Router>) -> Self {
+        Self { pool, router }
     }
 
     /// Ready to take traffic: a worker is admitted, or none is configured.
@@ -89,9 +97,19 @@ impl App {
         match request.uri().path() {
             "/healthz" => probe(request.method(), true),
             "/readyz" => probe(request.method(), self.ready()),
-            _ => match self.pool {
-                Some(pool) => php(&pool, request).await,
-                None => text(StatusCode::NOT_FOUND, "Not Found\n"),
+            path => match self.router.find(request.method(), path) {
+                Found::Route { .. } => match self.pool {
+                    Some(pool) => php(&pool, request).await,
+                    None => text(StatusCode::NOT_FOUND, "Not Found\n"),
+                },
+                Found::MethodNotAllowed(allow) => {
+                    let mut response = text(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed\n");
+                    if let Ok(allow) = HeaderValue::from_str(&allow) {
+                        response.headers_mut().insert(ALLOW, allow);
+                    }
+                    response
+                }
+                Found::NotFound => text(StatusCode::NOT_FOUND, "Not Found\n"),
             },
         }
     }

@@ -8,7 +8,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStderr, Command};
 
@@ -20,6 +20,8 @@ pub struct Runtime {
     /// The rest of its log, after the "listening" event.
     pub stderr: BufReader<ChildStderr>,
     pub addr: SocketAddr,
+    /// The "listening" event.
+    pub listening: Value,
     /// The log lines before the "listening" event.
     pub startup_log: Vec<String>,
 }
@@ -39,7 +41,7 @@ impl Runtime {
         let mut stderr = BufReader::new(child.stderr.take().expect("stderr is piped"));
 
         let mut startup_log = Vec::new();
-        let addr = tokio::time::timeout(Duration::from_secs(15), async {
+        let (addr, listening) = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let mut line = String::new();
                 let read = stderr
@@ -54,10 +56,11 @@ impl Runtime {
                 if let Some(event) = event
                     && event["message"] == "listening"
                 {
-                    break event["address"]
+                    let addr = event["address"]
                         .as_str()
                         .and_then(|addr| addr.parse().ok())
                         .unwrap_or_else(|| panic!("no address in {line}"));
+                    break (addr, event);
                 }
                 startup_log.push(line);
             }
@@ -68,6 +71,7 @@ impl Runtime {
             child,
             stderr,
             addr,
+            listening,
             startup_log,
         }
     }
@@ -151,9 +155,14 @@ impl Reply {
     }
 }
 
+/// A connection to the runtime: TCP, or TLS over TCP.
+pub trait Stream: AsyncRead + AsyncWrite + Unpin {}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Stream for S {}
+
 /// Sends a request without a body and reads the response. A `HEAD`
 /// response has no body to read.
-pub async fn send(stream: &mut TcpStream, method: &str, target: &str) -> Reply {
+pub async fn send(stream: &mut impl Stream, method: &str, target: &str) -> Reply {
     let head = format!("{method} {target} HTTP/1.1\r\nhost: test\r\n\r\n");
     stream
         .write_all(head.as_bytes())
@@ -162,12 +171,12 @@ pub async fn send(stream: &mut TcpStream, method: &str, target: &str) -> Reply {
     read_reply(stream, method != "HEAD").await
 }
 
-pub async fn get(stream: &mut TcpStream, target: &str) -> Reply {
+pub async fn get(stream: &mut impl Stream, target: &str) -> Reply {
     send(stream, "GET", target).await
 }
 
 /// Sends a request with `body` and reads the response.
-pub async fn send_body(stream: &mut TcpStream, method: &str, target: &str, body: &[u8]) -> Reply {
+pub async fn send_body(stream: &mut impl Stream, method: &str, target: &str, body: &[u8]) -> Reply {
     let head = format!(
         "{method} {target} HTTP/1.1\r\nhost: test\r\ncontent-length: {}\r\n\r\n",
         body.len()
@@ -193,7 +202,7 @@ pub fn alive(pid: u32) -> bool {
 /// the test instead of hanging it.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-async fn read_some(stream: &mut TcpStream, chunk: &mut [u8]) -> usize {
+async fn read_some(stream: &mut impl Stream, chunk: &mut [u8]) -> usize {
     tokio::time::timeout(READ_TIMEOUT, stream.read(chunk))
         .await
         .unwrap_or_else(|_| panic!("no response within {READ_TIMEOUT:?}"))
@@ -201,7 +210,7 @@ async fn read_some(stream: &mut TcpStream, chunk: &mut [u8]) -> usize {
 }
 
 /// Reads one response; its body is `content-length` bytes when `with_body`.
-pub async fn read_reply(stream: &mut TcpStream, with_body: bool) -> Reply {
+pub async fn read_reply(stream: &mut impl Stream, with_body: bool) -> Reply {
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 8192];
     let head_end = loop {
@@ -245,7 +254,7 @@ pub async fn read_reply(stream: &mut TcpStream, with_body: bool) -> Reply {
 
 /// Whether the server closed `stream` (read returns 0 or the connection is
 /// reset) within `within`.
-pub async fn closed_within(stream: &mut TcpStream, within: Duration) -> bool {
+pub async fn closed_within(stream: &mut impl Stream, within: Duration) -> bool {
     let mut byte = [0_u8; 1];
     matches!(
         tokio::time::timeout(within, stream.read(&mut byte)).await,

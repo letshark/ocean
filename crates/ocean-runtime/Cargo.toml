@@ -12,15 +12,22 @@ publish.workspace = true
 # Frame fields and response bodies share memory instead of being copied;
 # hyper uses the same type.
 bytes = "1"
-# The HTTP server (ADR-0001): HTTP/1.1 now, HTTP/2 with TLS in a later step.
-hyper = { version = "1", features = ["http1", "server"] }
-# hyper's tokio adapter and its graceful shutdown of open connections.
-hyper-util = { version = "0.1", features = ["http1", "server-graceful", "tokio"] }
+# The HTTP server (ADR-0001): HTTP/1.1, and HTTP/2 over TLS.
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+# hyper's tokio adapter, its executor for HTTP/2 streams, and its graceful
+# shutdown of open connections.
+hyper-util = { version = "0.1", features = ["http1", "http2", "server-graceful", "tokio"] }
 # Full<Bytes>, the body type of every response so far.
 http-body-util = "0.1"
 # The runtime's I/O (ADR-0001): sockets, signals, timers, select!, worker
 # processes and the pool's semaphore.
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+# TLS (plan decision 5): the aws-lc-rs provider, which has the post-quantum
+# key exchange X25519MLKEM768, preferred; TLS 1.2 kept for older clients.
+# Without the log feature: the runtime logs through tracing.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+# rustls on tokio sockets.
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 # Log events (plan decision 7); without the attribute macros, which the
 # runtime does not use and which would pull in syn.
 tracing = { version = "0.1", default-features = false, features = ["std"] }
@@ -28,6 +35,11 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "std"] }
 
 [dev-dependencies]
+# HTTP/2 client for the TLS tests.
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+# Self-signed certificates for the TLS tests, generated per run so none is
+# checked in; on the same aws-lc-rs provider.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 # Reads the runtime's JSON log lines; tracing-subscriber's json feature
 # already depends on it.
 serde_json = "1"

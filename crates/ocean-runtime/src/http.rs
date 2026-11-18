@@ -1,4 +1,4 @@
-//! The HTTP/1.1 server, on hyper.
+//! The HTTP server, on hyper: HTTP/1.1, and over TLS also HTTP/2.
 //!
 //! | Route | Answer |
 //! | --- | --- |
@@ -19,17 +19,19 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
-use hyper::header::{ALLOW, CONTENT_TYPE, HeaderName, HeaderValue};
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
-use hyper_util::server::graceful::GracefulShutdown;
-use tokio::net::TcpListener;
-use tracing::{error, warn};
+use hyper::header::{ALLOW, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue};
+use hyper::server::conn::{http1, http2};
+use hyper::service::{Service, service_fn};
+use hyper::{Method, Request, Response, StatusCode, Uri};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::graceful::{GracefulShutdown, Watcher};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
+use tracing::{debug, error, warn};
 
 use crate::ipc::frame;
 use crate::ipc::pool::{Pool, PoolError};
+use crate::tls;
 
 /// Largest request body passed to PHP.
 pub const MAX_BODY: usize = 8 * 1024 * 1024;
@@ -37,6 +39,9 @@ pub const MAX_BODY: usize = 8 * 1024 * 1024;
 /// Pause after a failed `accept()` (for example too many open files), so
 /// the loop does not spin.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(10);
+
+/// Longest a client may take to complete the TLS handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const TEXT: HeaderValue = HeaderValue::from_static("text/plain; charset=utf-8");
 
@@ -92,13 +97,15 @@ impl App {
     }
 }
 
-/// Serves HTTP/1.1 on `listener` until `shutdown` completes. Then it stops
+/// Serves `listener` until `shutdown` completes: plain HTTP/1.1, or with
+/// `tls` HTTPS, where ALPN picks HTTP/2 or HTTP/1.1. Then it stops
 /// accepting, closes idle keep-alive connections, and gives requests in
 /// flight up to `drain_timeout` to finish. The caller stops the pool
 /// afterwards.
 pub async fn serve(
     listener: TcpListener,
     app: App,
+    tls: Option<TlsAcceptor>,
     drain_timeout: Duration,
     shutdown: impl Future<Output = ()>,
 ) -> Drain {
@@ -121,18 +128,24 @@ pub async fn serve(
                 if let Err(error) = stream.set_nodelay(true) {
                     warn!(%error, "set_nodelay failed");
                 }
-                let app = app.clone();
-                let service = service_fn(move |request| {
-                    let app = app.clone();
-                    async move { Ok::<_, Infallible>(app.handle(request).await) }
-                });
-                let connection = http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), service);
-                let connection = graceful.watch(connection);
-                tokio::spawn(async move {
-                    // Clients closing or resetting connections is normal.
-                    let _ = connection.await;
-                });
+                if let Some(acceptor) = &tls {
+                    // The handshake runs in the connection's own task, so a
+                    // slow client does not hold up the accept loop.
+                    tokio::spawn(serve_tls(
+                        acceptor.clone(),
+                        stream,
+                        app.clone(),
+                        graceful.watcher(),
+                    ));
+                } else {
+                    let connection = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service(app.clone()));
+                    let connection = graceful.watch(connection);
+                    tokio::spawn(async move {
+                        // Clients closing or resetting connections is normal.
+                        let _ = connection.await;
+                    });
+                }
             }
             () = &mut shutdown => break,
         }
@@ -145,6 +158,51 @@ pub async fn serve(
     }
 }
 
+/// One HTTPS connection: the handshake, then HTTP/2 if the client chose it
+/// through ALPN, HTTP/1.1 otherwise. A failed handshake (a scanner, a
+/// client that gives up, plain HTTP sent to this port) is routine and only
+/// logged at debug level.
+async fn serve_tls(acceptor: TlsAcceptor, stream: TcpStream, app: App, watcher: Watcher) {
+    let stream = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(error)) => {
+            debug!(%error, "TLS handshake failed");
+            return;
+        }
+        Err(_) => {
+            debug!("TLS handshake timed out");
+            return;
+        }
+    };
+    let h2 = stream.get_ref().1.alpn_protocol() == Some(tls::H2);
+    let io = TokioIo::new(stream);
+    // Clients closing or resetting connections is normal.
+    if h2 {
+        let connection =
+            http2::Builder::new(TokioExecutor::new()).serve_connection(io, service(app));
+        let _ = watcher.watch(connection).await;
+    } else {
+        let connection = http1::Builder::new().serve_connection(io, service(app));
+        let _ = watcher.watch(connection).await;
+    }
+}
+
+/// The hyper service of one connection.
+fn service(
+    app: App,
+) -> impl Service<
+    Request<Incoming>,
+    Response = Response<Full<Bytes>>,
+    Error = Infallible,
+    Future: Send + 'static,
+> + Clone
++ Send
++ 'static {
+    service_fn(move |request| {
+        let app = app.clone();
+        async move { Ok::<_, Infallible>(app.handle(request).await) }
+    })
+}
 /// `/healthz` and `/readyz`.
 fn probe(method: &Method, ok: bool) -> Response<Full<Bytes>> {
     if method != Method::GET && method != Method::HEAD {
@@ -179,16 +237,7 @@ async fn php(pool: &Arc<Pool>, request: Request<Incoming>) -> Response<Full<Byte
                 .map_or("/", |target| target.as_str())
                 .as_bytes(),
         ),
-        headers: parts
-            .headers
-            .iter()
-            .map(|(name, value)| {
-                (
-                    Bytes::copy_from_slice(name.as_str().as_bytes()),
-                    Bytes::copy_from_slice(value.as_bytes()),
-                )
-            })
-            .collect(),
+        headers: worker_headers(&parts.headers, &parts.uri),
         body,
     };
 
@@ -210,6 +259,30 @@ async fn php(pool: &Arc<Pool>, request: Request<Incoming>) -> Response<Full<Byte
             text(StatusCode::BAD_GATEWAY, "Bad Gateway\n")
         }
     }
+}
+
+/// The request headers as the worker receives them. HTTP/2 carries the host
+/// in the `:authority` pseudo-header rather than in `host`; it is passed on
+/// as `host`, so PHP sees the same header over either protocol.
+fn worker_headers(headers: &HeaderMap, uri: &Uri) -> Vec<(Bytes, Bytes)> {
+    let mut pairs: Vec<(Bytes, Bytes)> = headers
+        .iter()
+        .map(|(name, value)| {
+            (
+                Bytes::copy_from_slice(name.as_str().as_bytes()),
+                Bytes::copy_from_slice(value.as_bytes()),
+            )
+        })
+        .collect();
+    if !headers.contains_key(HOST)
+        && let Some(authority) = uri.authority()
+    {
+        pairs.push((
+            Bytes::from_static(b"host"),
+            Bytes::copy_from_slice(authority.as_str().as_bytes()),
+        ));
+    }
+    pairs
 }
 
 /// Builds the HTTP response from a worker's response. Hop-by-hop headers
@@ -299,6 +372,34 @@ mod tests {
         for name in ["content-length", "transfer-encoding", "connection"] {
             assert!(!http.headers().contains_key(name), "{name}");
         }
+    }
+
+    #[test]
+    fn http2_requests_pass_their_authority_as_host() {
+        let mut headers = HeaderMap::new();
+        headers.insert("accept", HeaderValue::from_static("*/*"));
+        let uri: Uri = "https://example.test:8443/orders?id=1"
+            .parse()
+            .expect("a URI");
+        assert_eq!(
+            worker_headers(&headers, &uri),
+            [
+                (Bytes::from_static(b"accept"), Bytes::from_static(b"*/*")),
+                (
+                    Bytes::from_static(b"host"),
+                    Bytes::from_static(b"example.test:8443")
+                ),
+            ]
+        );
+
+        // HTTP/1.1 sends host itself; it is not doubled.
+        headers.insert(HOST, HeaderValue::from_static("example.test"));
+        let pairs = worker_headers(&headers, &uri);
+        assert_eq!(pairs.iter().filter(|(name, _)| name == "host").count(), 1);
+        assert_eq!(
+            worker_headers(&headers, &"/orders".parse().expect("a URI")).len(),
+            2
+        );
     }
 
     #[test]

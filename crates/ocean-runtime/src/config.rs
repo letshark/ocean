@@ -12,7 +12,7 @@ use crate::log;
 
 /// The usage line printed with every argument error.
 pub const USAGE: &str = "usage: ocean-runtime [--listen=ADDR] [--threads=N] [--drain-timeout=SECONDS] \
-     [--log-format=json|text] \
+     [--log-format=json|text] [--tls-cert=PEM --tls-key=PEM] \
      [--worker=SCRIPT [--php=PATH] [--workers=N] [--request-timeout=SECONDS] [--max-worker-rss=MIB]] \
      | --version";
 
@@ -47,9 +47,20 @@ pub struct Config {
     pub drain_timeout: Duration,
     /// How log events are written; JSON by default.
     pub log_format: log::Format,
+    /// The certificate and key to serve HTTPS with; plain HTTP without.
+    pub tls: Option<TlsFiles>,
     /// The PHP workers; `None` without `--worker`, when only the runtime's
     /// own routes are served.
     pub workers: Option<WorkerConfig>,
+}
+
+/// PEM files for TLS.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TlsFiles {
+    /// The certificate chain, leaf first.
+    pub cert: PathBuf,
+    /// The private key of the leaf certificate.
+    pub key: PathBuf,
 }
 
 /// How to run the PHP workers.
@@ -97,8 +108,10 @@ impl Command {
             threads: cpus,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
             log_format: log::Format::default(),
+            tls: None,
             workers: None,
         };
+        let (mut tls_cert, mut tls_key) = (None, None);
         let mut script = None;
         let mut workers = WorkerConfig {
             script: PathBuf::new(),
@@ -123,6 +136,8 @@ impl Command {
                     config.drain_timeout = Duration::from_secs(parse(name, value)?);
                 }
                 "--log-format" => config.log_format = parse(name, value)?,
+                "--tls-cert" => tls_cert = Some(PathBuf::from(non_empty(name, value)?)),
+                "--tls-key" => tls_key = Some(PathBuf::from(non_empty(name, value)?)),
                 "--worker" => script = Some(PathBuf::from(non_empty(name, value)?)),
                 "--php" => workers.php = PathBuf::from(non_empty(name, value)?),
                 "--workers" => workers.count = at_least_one(name, value)?,
@@ -141,6 +156,12 @@ impl Command {
             }
         }
 
+        config.tls = match (tls_cert, tls_key) {
+            (Some(cert), Some(key)) => Some(TlsFiles { cert, key }),
+            (Some(_), None) => return Err("--tls-cert needs --tls-key=PEM".to_owned()),
+            (None, Some(_)) => return Err("--tls-key needs --tls-cert=PEM".to_owned()),
+            (None, None) => None,
+        };
         match (script, worker_flag) {
             (Some(script), _) => config.workers = Some(WorkerConfig { script, ..workers }),
             (None, Some(flag)) => return Err(format!("{flag} needs --worker=SCRIPT")),
@@ -203,6 +224,7 @@ mod tests {
         assert!(config.threads.get() >= 1);
         assert_eq!(config.drain_timeout, Duration::from_secs(5));
         assert_eq!(config.log_format, log::Format::Json);
+        assert_eq!(config.tls, None);
         assert_eq!(config.workers, None);
 
         let workers = serve_config(&["--worker=w.php"]).workers.unwrap();
@@ -220,6 +242,8 @@ mod tests {
             "--threads=3",
             "--drain-timeout=0",
             "--log-format=text",
+            "--tls-cert=/etc/ocean/cert.pem",
+            "--tls-key=/etc/ocean/key.pem",
             "--worker=/srv/worker.php",
             "--php=/usr/local/bin/php",
             "--workers=2",
@@ -230,6 +254,13 @@ mod tests {
         assert_eq!(config.threads.get(), 3);
         assert_eq!(config.drain_timeout, Duration::ZERO);
         assert_eq!(config.log_format, log::Format::Text);
+        assert_eq!(
+            config.tls,
+            Some(TlsFiles {
+                cert: PathBuf::from("/etc/ocean/cert.pem"),
+                key: PathBuf::from("/etc/ocean/key.pem"),
+            })
+        );
         assert_eq!(
             config.workers,
             Some(WorkerConfig {
@@ -256,6 +287,9 @@ mod tests {
             (&["--drain-timeout=-1"], "--drain-timeout"),
             (&["--drain-timeout=1.5"], "--drain-timeout"),
             (&["--worker="], "--worker: empty"),
+            (&["--tls-cert=c.pem"], "--tls-cert needs --tls-key=PEM"),
+            (&["--tls-key=k.pem"], "--tls-key needs --tls-cert=PEM"),
+            (&["--tls-cert=", "--tls-key=k.pem"], "--tls-cert: empty"),
             (
                 &["--log-format=yaml"],
                 "--log-format \"yaml\": expected json or text",

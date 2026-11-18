@@ -15,6 +15,7 @@ const ARGS: &[&str] = &["--threads=1", "--drain-timeout=1"];
 
 async fn stops_cleanly_on(signal: &str) {
     let runtime = Runtime::start(ARGS).await;
+    assert_eq!(runtime.listening["scheme"], "http", "{}", runtime.listening);
     let mut stream = runtime.connect().await;
     assert_eq!(get(&mut stream, "/healthz").await.status, 200);
 

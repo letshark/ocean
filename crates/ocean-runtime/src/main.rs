@@ -7,7 +7,7 @@ use std::sync::Arc;
 use ocean_runtime::config::{Command, Config, USAGE, WorkerConfig};
 use ocean_runtime::http::{self, App, Drain};
 use ocean_runtime::ipc::pool::{DEFAULT_STOP_TIMEOUT, Pool, PoolOptions, WorkerCommand};
-use ocean_runtime::log;
+use ocean_runtime::{log, tls};
 use tokio::net::TcpListener;
 use tokio::runtime::Builder;
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -60,6 +60,18 @@ fn serve(config: &Config) -> ExitCode {
             listen_for("SIGINT", SignalKind::interrupt()),
         );
 
+        // Before the workers boot: a wrong file fails the start at once.
+        let tls = match &config.tls {
+            Some(files) => match tls::acceptor(&files.cert, &files.key) {
+                Ok(acceptor) => Some(acceptor),
+                Err(error) => {
+                    error!(%error, "cannot set up TLS");
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => None,
+        };
+
         // The workers boot before the port opens, so the first request
         // already finds them ready.
         let pool = if let Some(workers) = &config.workers {
@@ -80,13 +92,19 @@ fn serve(config: &Config) -> ExitCode {
             }
         };
         match listener.local_addr() {
-            Ok(address) => info!(%address, threads = config.threads.get(), "listening"),
+            Ok(address) => info!(
+                %address,
+                scheme = if tls.is_some() { "https" } else { "http" },
+                threads = config.threads.get(),
+                "listening"
+            ),
             Err(error) => warn!(%error, "listening, address unknown"),
         }
 
         let drain = http::serve(
             listener,
             App::new(pool.clone()),
+            tls,
             config.drain_timeout,
             shutdown,
         )

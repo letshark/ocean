@@ -27,6 +27,7 @@ impl Server {
         let task = tokio::spawn(http::serve(
             listener,
             App::default(),
+            None,
             drain_timeout,
             async {
                 let _ = stopped.await;

@@ -6,23 +6,16 @@
 
 mod common;
 
-use std::path::Path;
 use std::time::{Duration, Instant};
 
-use common::{BIN, Runtime, alive, events, find, get, logged, send_body};
+use common::{Artifact, BIN, Runtime, alive, events, find, get, logged, send_body};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-fn worker_arg() -> String {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/test-worker.php");
-    format!("--worker={}", script.display())
-}
-
 async fn start(extra: &[&str]) -> Runtime {
-    let worker = worker_arg();
-    let mut args = vec!["--threads=2", "--drain-timeout=5", worker.as_str()];
+    let mut args = vec!["--threads=2", "--drain-timeout=5"];
     args.extend_from_slice(extra);
-    Runtime::start(&args).await
+    Runtime::start("test-worker.php", &args).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -36,10 +29,12 @@ async fn requests_reach_php_and_answers_come_back() {
     let started = find(&startup, "worker started");
     assert_eq!(started.len(), 2, "{startup}");
     assert_ne!(started[0]["worker"], started[1]["worker"], "{startup}");
-    assert!(
-        ready[0]["script"]
-            .as_str()
-            .is_some_and(|script| script.ends_with("tests/fixtures/test-worker.php")),
+    // The script is the artifact's.
+    let artifact = runtime.artifact.dir.display().to_string();
+    assert_eq!(ready[0]["artifact"], artifact, "{startup}");
+    assert_eq!(
+        ready[0]["script"],
+        format!("{artifact}/worker.php"),
         "{startup}"
     );
     let mut stream = runtime.connect().await;
@@ -224,59 +219,46 @@ async fn a_shutdown_finishes_requests_then_stops_the_workers() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_that_cannot_boot_fails_the_start_with_exit_code_1() {
-    let fails = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/boot-fails.php");
-    for (script, why, status) in [
-        (
-            Path::new("/nonexistent/worker.php"),
-            "Could not open input file: /nonexistent/worker.php",
-            "exit status: 1",
-        ),
-        (
-            fails.as_path(),
-            "boot-fails: the application cannot start",
-            "exit status: 3",
-        ),
-    ] {
-        let output = tokio::time::timeout(
-            Duration::from_secs(15),
-            Command::new(BIN)
-                .arg("--listen=127.0.0.1:0")
-                .arg("--workers=1")
-                .arg(format!("--worker={}", script.display()))
-                .output(),
-        )
-        .await
-        .expect("the runtime gives up within 15 s")
-        .expect("the binary runs");
-        assert_eq!(output.status.code(), Some(1), "{}", script.display());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let failure = find(&stderr, "cannot start the PHP workers");
-        assert_eq!(failure.len(), 1, "{stderr}");
-        assert_eq!(failure[0]["level"], "ERROR", "{stderr}");
-        assert!(
-            failure[0]["error"]
-                .as_str()
-                .is_some_and(|error| error.starts_with("PHP worker did not boot: ")),
-            "{stderr}"
-        );
-        assert!(!logged(&stderr, "listening"), "{stderr}");
+    let artifact = Artifact::running("boot-fails.php");
+    let output = tokio::time::timeout(
+        Duration::from_secs(15),
+        Command::new(BIN)
+            .arg("--listen=127.0.0.1:0")
+            .arg("--workers=1")
+            .arg(artifact.arg())
+            .output(),
+    )
+    .await
+    .expect("the runtime gives up within 15 s")
+    .expect("the binary runs");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let failure = find(&stderr, "cannot start the PHP workers");
+    assert_eq!(failure.len(), 1, "{stderr}");
+    assert_eq!(failure[0]["level"], "ERROR", "{stderr}");
+    assert!(
+        failure[0]["error"]
+            .as_str()
+            .is_some_and(|error| error.starts_with("PHP worker did not boot: ")),
+        "{stderr}"
+    );
+    assert!(!logged(&stderr, "listening"), "{stderr}");
 
-        // Why a worker did not boot is usually on its stderr: it reaches
-        // the log, with the worker's pid, before the runtime exits.
-        let said = find(&stderr, why);
-        assert_eq!(said.len(), 1, "{stderr}");
-        assert_eq!(said[0]["target"], "php", "{stderr}");
-        assert!(said[0]["worker"].is_u64(), "{stderr}");
+    // Why a worker did not boot is usually on its stderr: it reaches the
+    // log, with the worker's pid, before the runtime exits.
+    let said = find(&stderr, "boot-fails: the application cannot start");
+    assert_eq!(said.len(), 1, "{stderr}");
+    assert_eq!(said[0]["target"], "php", "{stderr}");
+    assert!(said[0]["worker"].is_u64(), "{stderr}");
 
-        // Then the runtime says which worker it was and how it exited.
-        let did_not_boot = find(&stderr, "worker did not boot");
-        assert_eq!(did_not_boot.len(), 1, "{stderr}");
-        assert_eq!(did_not_boot[0]["worker"], said[0]["worker"], "{stderr}");
-        assert_eq!(did_not_boot[0]["status"], status, "{stderr}");
-        assert_eq!(
-            did_not_boot[0]["error"], "it exited before reporting ready",
-            "{stderr}"
-        );
-        assert!(!logged(&stderr, "worker started"), "{stderr}");
-    }
+    // Then the runtime says which worker it was and how it exited.
+    let did_not_boot = find(&stderr, "worker did not boot");
+    assert_eq!(did_not_boot.len(), 1, "{stderr}");
+    assert_eq!(did_not_boot[0]["worker"], said[0]["worker"], "{stderr}");
+    assert_eq!(did_not_boot[0]["status"], "exit status: 3", "{stderr}");
+    assert_eq!(
+        did_not_boot[0]["error"], "it exited before reporting ready",
+        "{stderr}"
+    );
+    assert!(!logged(&stderr, "worker started"), "{stderr}");
 }

@@ -17,7 +17,8 @@ fn prints_the_version() {
 #[test]
 fn rejects_bad_arguments_before_serving() {
     for args in [
-        &["serve"][..],
+        &[][..],
+        &["serve"],
         &["--version", "extra"],
         &["--threads=0"],
         &["--listen=nope"],

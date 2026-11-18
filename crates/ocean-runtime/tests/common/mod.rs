@@ -1,18 +1,80 @@
-//! Shared by the integration tests: the runtime binary and its JSON log, and
-//! a minimal raw HTTP/1.1 client, so no client library is needed.
+//! Shared by the integration tests: artifacts that run a fixture worker,
+//! the runtime binary and its JSON log, and a minimal raw HTTP/1.1 client,
+//! so no client library is needed.
 
 #![allow(dead_code, reason = "each test crate uses a subset of the helpers")]
 
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use ocean_artifact::Manifest;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStderr, Command};
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_ocean-runtime");
+
+/// An artifact in a fresh temporary directory, removed on drop.
+pub struct Artifact {
+    pub dir: PathBuf,
+}
+
+impl Artifact {
+    /// An empty directory, for a test to write its own manifest into.
+    pub fn empty() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ocean-runtime-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a temporary directory");
+        Self { dir }
+    }
+
+    /// An artifact whose worker script, `worker.php`, runs `fixture` from
+    /// `tests/fixtures/`: it stands in for the script `sea build` will
+    /// generate.
+    pub fn running(fixture: &str) -> Self {
+        let artifact = Self::empty();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(fixture);
+        let quoted = fixture
+            .display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('\'', "\\'");
+        std::fs::write(
+            artifact.dir.join("worker.php"),
+            format!("<?php\n\ndeclare(strict_types=1);\n\nrequire '{quoted}';\n"),
+        )
+        .expect("worker script written");
+        ocean_artifact::write(
+            &artifact.dir,
+            &Manifest {
+                worker: "worker.php".to_owned(),
+            },
+        )
+        .expect("manifest written");
+        artifact
+    }
+
+    pub fn arg(&self) -> String {
+        format!("--artifact={}", self.dir.display())
+    }
+}
+
+impl Drop for Artifact {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
 
 /// The runtime binary on an ephemeral port.
 pub struct Runtime {
@@ -24,15 +86,26 @@ pub struct Runtime {
     pub listening: Value,
     /// The log lines before the "listening" event.
     pub startup_log: Vec<String>,
+    /// Kept while the runtime runs: replacement workers start from it.
+    pub artifact: Artifact,
 }
 
 impl Runtime {
-    /// Starts the binary on `127.0.0.1:0` with `args` and waits for its
-    /// "listening" event, which names the address.
-    pub async fn start(args: &[&str]) -> Self {
-        let mut child = Command::new(BIN)
+    /// Starts the binary on `127.0.0.1:0` with an artifact running
+    /// `fixture` and `args`, and waits for its "listening" event, which
+    /// names the address.
+    pub async fn start(fixture: &str, args: &[&str]) -> Self {
+        let artifact = Artifact::running(fixture);
+        let mut command = Command::new(BIN);
+        command.arg(artifact.arg()).args(args);
+        Self::spawn(command, artifact).await
+    }
+
+    /// Starts `command`, the binary with its arguments, on `127.0.0.1:0`,
+    /// keeping `artifact` until the runtime is dropped.
+    pub async fn spawn(mut command: Command, artifact: Artifact) -> Self {
+        let mut child = command
             .arg("--listen=127.0.0.1:0")
-            .args(args)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -73,6 +146,7 @@ impl Runtime {
             addr,
             listening,
             startup_log,
+            artifact,
         }
     }
 

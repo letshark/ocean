@@ -11,9 +11,9 @@ use crate::ipc::pool::DEFAULT_REQUEST_TIMEOUT;
 use crate::log;
 
 /// The usage line printed with every argument error.
-pub const USAGE: &str = "usage: ocean-runtime [--listen=ADDR] [--threads=N] [--drain-timeout=SECONDS] \
-     [--log-format=json|text] [--tls-cert=PEM --tls-key=PEM] \
-     [--worker=SCRIPT [--php=PATH] [--workers=N] [--request-timeout=SECONDS] [--max-worker-rss=MIB]] \
+pub const USAGE: &str = "usage: ocean-runtime --artifact=DIR [--listen=ADDR] [--threads=N] \
+     [--drain-timeout=SECONDS] [--log-format=json|text] [--tls-cert=PEM --tls-key=PEM] \
+     [--php=PATH] [--workers=N] [--request-timeout=SECONDS] [--max-worker-rss=MIB] \
      | --version";
 
 const DEFAULT_LISTEN: SocketAddr =
@@ -39,6 +39,9 @@ pub enum Command {
 /// How to serve.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Config {
+    /// The directory `sea build` wrote; the runtime does not start without
+    /// a valid artifact there (plan gate 1).
+    pub artifact: PathBuf,
     /// Address the HTTP server binds to; `0.0.0.0:8080` by default.
     pub listen: SocketAddr,
     /// tokio worker threads; the number of available CPUs by default.
@@ -49,9 +52,8 @@ pub struct Config {
     pub log_format: log::Format,
     /// The certificate and key to serve HTTPS with; plain HTTP without.
     pub tls: Option<TlsFiles>,
-    /// The PHP workers; `None` without `--worker`, when only the runtime's
-    /// own routes are served.
-    pub workers: Option<WorkerConfig>,
+    /// How to run the PHP workers; the script comes from the artifact.
+    pub workers: WorkerConfig,
 }
 
 /// PEM files for TLS.
@@ -66,8 +68,6 @@ pub struct TlsFiles {
 /// How to run the PHP workers.
 #[derive(Debug, PartialEq, Eq)]
 pub struct WorkerConfig {
-    /// The worker script each PHP process runs.
-    pub script: PathBuf,
     /// The PHP CLI binary; `php` on the PATH by default.
     pub php: PathBuf,
     /// Worker processes; the number of available CPUs by default.
@@ -78,14 +78,6 @@ pub struct WorkerConfig {
     pub max_rss: Option<u64>,
 }
 
-/// Flags that only make sense with `--worker`.
-const WORKER_FLAGS: [&str; 4] = [
-    "--php",
-    "--workers",
-    "--request-timeout",
-    "--max-worker-rss",
-];
-
 impl Command {
     /// Parses `--version` alone, or the serve flags in [`USAGE`]; anything
     /// else is an error.
@@ -93,7 +85,7 @@ impl Command {
     /// # Errors
     ///
     /// A message naming the unknown argument, the invalid value, or the
-    /// worker flag given without `--worker`.
+    /// missing `--artifact`.
     pub fn from_args(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let args: Vec<String> = args.into_iter().collect();
         if let [only] = args.as_slice()
@@ -104,32 +96,29 @@ impl Command {
 
         let cpus = thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
         let mut config = Config {
+            artifact: PathBuf::new(),
             listen: DEFAULT_LISTEN,
             threads: cpus,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
             log_format: log::Format::default(),
             tls: None,
-            workers: None,
+            workers: WorkerConfig {
+                php: PathBuf::from(DEFAULT_PHP),
+                count: cpus,
+                request_timeout: DEFAULT_REQUEST_TIMEOUT,
+                max_rss: None,
+            },
         };
+        let mut artifact = None;
         let (mut tls_cert, mut tls_key) = (None, None);
-        let mut script = None;
-        let mut workers = WorkerConfig {
-            script: PathBuf::new(),
-            php: PathBuf::from(DEFAULT_PHP),
-            count: cpus,
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            max_rss: None,
-        };
-        let mut worker_flag = None;
+        let workers = &mut config.workers;
 
         for arg in &args {
             let Some((name, value)) = arg.split_once('=') else {
                 return Err(format!("unknown argument {arg:?}"));
             };
-            if WORKER_FLAGS.contains(&name) {
-                worker_flag = Some(name);
-            }
             match name {
+                "--artifact" => artifact = Some(PathBuf::from(non_empty(name, value)?)),
                 "--listen" => config.listen = parse(name, value)?,
                 "--threads" => config.threads = at_least_one(name, value)?,
                 "--drain-timeout" => {
@@ -138,7 +127,6 @@ impl Command {
                 "--log-format" => config.log_format = parse(name, value)?,
                 "--tls-cert" => tls_cert = Some(PathBuf::from(non_empty(name, value)?)),
                 "--tls-key" => tls_key = Some(PathBuf::from(non_empty(name, value)?)),
-                "--worker" => script = Some(PathBuf::from(non_empty(name, value)?)),
                 "--php" => workers.php = PathBuf::from(non_empty(name, value)?),
                 "--workers" => workers.count = at_least_one(name, value)?,
                 "--request-timeout" => {
@@ -156,17 +144,13 @@ impl Command {
             }
         }
 
+        config.artifact = artifact.ok_or("--artifact=DIR is required")?;
         config.tls = match (tls_cert, tls_key) {
             (Some(cert), Some(key)) => Some(TlsFiles { cert, key }),
             (Some(_), None) => return Err("--tls-cert needs --tls-key=PEM".to_owned()),
             (None, Some(_)) => return Err("--tls-key needs --tls-cert=PEM".to_owned()),
             (None, None) => None,
         };
-        match (script, worker_flag) {
-            (Some(script), _) => config.workers = Some(WorkerConfig { script, ..workers }),
-            (None, Some(flag)) => return Err(format!("{flag} needs --worker=SCRIPT")),
-            (None, None) => {}
-        }
         Ok(Self::Serve(config))
     }
 }
@@ -219,37 +203,35 @@ mod tests {
 
     #[test]
     fn defaults() {
-        let config = serve_config(&[]);
+        let config = serve_config(&["--artifact=build"]);
+        assert_eq!(config.artifact, PathBuf::from("build"));
         assert_eq!(config.listen, "0.0.0.0:8080".parse().unwrap());
         assert!(config.threads.get() >= 1);
         assert_eq!(config.drain_timeout, Duration::from_secs(5));
         assert_eq!(config.log_format, log::Format::Json);
         assert_eq!(config.tls, None);
-        assert_eq!(config.workers, None);
-
-        let workers = serve_config(&["--worker=w.php"]).workers.unwrap();
-        assert_eq!(workers.script, PathBuf::from("w.php"));
-        assert_eq!(workers.php, PathBuf::from("php"));
-        assert_eq!(workers.count, config.threads);
-        assert_eq!(workers.request_timeout, Duration::from_secs(30));
-        assert_eq!(workers.max_rss, None);
+        assert_eq!(config.workers.php, PathBuf::from("php"));
+        assert_eq!(config.workers.count, config.threads);
+        assert_eq!(config.workers.request_timeout, Duration::from_secs(30));
+        assert_eq!(config.workers.max_rss, None);
     }
 
     #[test]
     fn explicit_values() {
         let config = serve_config(&[
+            "--artifact=/srv/app/build",
             "--listen=127.0.0.1:9000",
             "--threads=3",
             "--drain-timeout=0",
             "--log-format=text",
             "--tls-cert=/etc/ocean/cert.pem",
             "--tls-key=/etc/ocean/key.pem",
-            "--worker=/srv/worker.php",
             "--php=/usr/local/bin/php",
             "--workers=2",
             "--request-timeout=5",
             "--max-worker-rss=256",
         ]);
+        assert_eq!(config.artifact, PathBuf::from("/srv/app/build"));
         assert_eq!(config.listen, "127.0.0.1:9000".parse().unwrap());
         assert_eq!(config.threads.get(), 3);
         assert_eq!(config.drain_timeout, Duration::ZERO);
@@ -263,18 +245,29 @@ mod tests {
         );
         assert_eq!(
             config.workers,
-            Some(WorkerConfig {
-                script: PathBuf::from("/srv/worker.php"),
+            WorkerConfig {
                 php: PathBuf::from("/usr/local/bin/php"),
                 count: NonZeroUsize::new(2).unwrap(),
                 request_timeout: Duration::from_secs(5),
                 max_rss: Some(256 * 1024 * 1024),
-            })
+            }
         );
         assert_eq!(
-            serve_config(&["--listen=[::1]:80"]).listen,
+            serve_config(&["--artifact=build", "--listen=[::1]:80"]).listen,
             "[::1]:80".parse().unwrap()
         );
+    }
+
+    #[test]
+    fn the_artifact_is_required() {
+        for (args, mentions) in [
+            (&[][..], "--artifact=DIR is required"),
+            (&["--threads=1"], "--artifact=DIR is required"),
+            (&["--artifact="], "--artifact: empty"),
+        ] {
+            let error = parse_args(args).unwrap_err();
+            assert!(error.contains(mentions), "{args:?}: {error}");
+        }
     }
 
     #[test]
@@ -286,7 +279,6 @@ mod tests {
             (&["--listen=127.0.0.1"], "--listen"),
             (&["--drain-timeout=-1"], "--drain-timeout"),
             (&["--drain-timeout=1.5"], "--drain-timeout"),
-            (&["--worker="], "--worker: empty"),
             (&["--tls-cert=c.pem"], "--tls-cert needs --tls-key=PEM"),
             (&["--tls-key=k.pem"], "--tls-key needs --tls-cert=PEM"),
             (&["--tls-cert=", "--tls-key=k.pem"], "--tls-cert: empty"),
@@ -294,29 +286,19 @@ mod tests {
                 &["--log-format=yaml"],
                 "--log-format \"yaml\": expected json or text",
             ),
-            (
-                &["--worker=w.php", "--workers=0"],
-                "--workers \"0\": must be at least 1",
-            ),
-            (
-                &["--worker=w.php", "--request-timeout=0"],
-                "--request-timeout",
-            ),
-            (
-                &["--worker=w.php", "--max-worker-rss=0"],
-                "--max-worker-rss",
-            ),
-            (&["--worker=w.php", "--php="], "--php: empty"),
-            (&["--workers=2"], "--workers needs --worker=SCRIPT"),
-            (
-                &["--max-worker-rss=64"],
-                "--max-worker-rss needs --worker=SCRIPT",
-            ),
+            (&["--workers=0"], "--workers \"0\": must be at least 1"),
+            (&["--request-timeout=0"], "--request-timeout"),
+            (&["--max-worker-rss=0"], "--max-worker-rss"),
+            (&["--php="], "--php: empty"),
+            // The flag the artifact replaced.
+            (&["--worker=w.php"], "unknown argument"),
             (&["--verbose"], "unknown argument"),
             (&["--verbose=1"], "unknown argument"),
             (&["serve"], "unknown argument"),
         ] {
-            let error = parse_args(args).unwrap_err();
+            let mut with_artifact = vec!["--artifact=build"];
+            with_artifact.extend_from_slice(args);
+            let error = parse_args(&with_artifact).unwrap_err();
             assert!(error.contains(mentions), "{args:?}: {error}");
         }
     }

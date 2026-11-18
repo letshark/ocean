@@ -9,6 +9,8 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The artifact the runtime boots from (plan gate 1), shared with sea.
+ocean-artifact = { path = "../ocean-artifact" }
 # Frame fields and response bodies share memory instead of being copied;
 # hyper uses the same type.
 bytes = "1"

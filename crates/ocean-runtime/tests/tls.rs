@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use common::{BIN, Runtime, find, get, logged};
+use common::{Artifact, BIN, Runtime, find, get, logged};
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http2;
 use hyper::{Request, Version};
@@ -67,22 +67,18 @@ impl Drop for Certificate {
     }
 }
 
-fn worker_arg() -> String {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/test-worker.php");
-    format!("--worker={}", script.display())
-}
-
 async fn start(certificate: &Certificate) -> Runtime {
     let [cert, key] = certificate.args();
-    let worker = worker_arg();
-    let runtime = Runtime::start(&[
-        "--threads=2",
-        "--workers=1",
-        "--drain-timeout=5",
-        &cert,
-        &key,
-        &worker,
-    ])
+    let runtime = Runtime::start(
+        "test-worker.php",
+        &[
+            "--threads=2",
+            "--workers=1",
+            "--drain-timeout=5",
+            &cert,
+            &key,
+        ],
+    )
     .await;
     assert_eq!(
         runtime.listening["scheme"], "https",
@@ -296,7 +292,7 @@ async fn a_shutdown_finishes_http2_requests() {
 async fn a_wrong_certificate_or_key_fails_the_start_with_exit_code_1() {
     let certificate = Certificate::generate("wrong");
     let other = Certificate::generate("other");
-    let worker = worker_arg();
+    let artifact = Artifact::running("test-worker.php");
     for (cert, key, mentions) in [
         (
             Path::new("/nonexistent/cert.pem"),
@@ -320,7 +316,7 @@ async fn a_wrong_certificate_or_key_fails_the_start_with_exit_code_1() {
                 .arg("--listen=127.0.0.1:0")
                 .arg(format!("--tls-cert={}", cert.display()))
                 .arg(format!("--tls-key={}", key.display()))
-                .arg(&worker)
+                .arg(artifact.arg())
                 .output(),
         )
         .await

@@ -8,5 +8,11 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[dependencies]
+# The manifest is JSON (plan decision 6). Read through serde_json's Value
+# rather than derived types, so no proc-macro crate is built; the runtime
+# already depends on serde_json through tracing-subscriber.
+serde_json = "1"
+
 [lints]
 workspace = true

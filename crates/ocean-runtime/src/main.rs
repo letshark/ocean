@@ -4,6 +4,7 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use ocean_artifact::Artifact;
 use ocean_runtime::config::{Command, Config, USAGE, WorkerConfig};
 use ocean_runtime::http::{self, App, Drain};
 use ocean_runtime::ipc::pool::{DEFAULT_STOP_TIMEOUT, Pool, PoolOptions, WorkerCommand};
@@ -60,6 +61,16 @@ fn serve(config: &Config) -> ExitCode {
             listen_for("SIGINT", SignalKind::interrupt()),
         );
 
+        // Nothing is served without an artifact the build checked (plan
+        // gate 1).
+        let artifact = match Artifact::load(&config.artifact) {
+            Ok(artifact) => artifact,
+            Err(error) => {
+                error!(%error, "cannot load the artifact");
+                return ExitCode::FAILURE;
+            }
+        };
+
         // Before the workers boot: a wrong file fails the start at once.
         let tls = match &config.tls {
             Some(files) => match tls::acceptor(&files.cert, &files.key) {
@@ -74,14 +85,8 @@ fn serve(config: &Config) -> ExitCode {
 
         // The workers boot before the port opens, so the first request
         // already finds them ready.
-        let pool = if let Some(workers) = &config.workers {
-            let Some(pool) = start_pool(workers).await else {
-                return ExitCode::FAILURE;
-            };
-            Some(pool)
-        } else {
-            warn!("no --worker given; only the runtime's own routes are served");
-            None
+        let Some(pool) = start_pool(&artifact, &config.workers).await else {
+            return ExitCode::FAILURE;
         };
 
         let listener = match TcpListener::bind(config.listen).await {
@@ -103,7 +108,7 @@ fn serve(config: &Config) -> ExitCode {
 
         let drain = http::serve(
             listener,
-            App::new(pool.clone()),
+            App::new(Some(pool.clone())),
             tls,
             config.drain_timeout,
             shutdown,
@@ -116,33 +121,36 @@ fn serve(config: &Config) -> ExitCode {
             );
         }
         // Requests are drained, so the workers are idle: stop them.
-        if let Some(pool) = pool {
-            pool.shutdown(DEFAULT_STOP_TIMEOUT).await;
-        }
+        pool.shutdown(DEFAULT_STOP_TIMEOUT).await;
         info!("stopped");
         ExitCode::SUCCESS
     })
 }
 
-/// Starts the PHP workers and waits until all are ready; `None`, after
-/// logging why, if one cannot be started.
-async fn start_pool(workers: &WorkerConfig) -> Option<Arc<Pool>> {
+/// Starts the PHP workers on the artifact's worker script and waits until
+/// all are ready; `None`, after logging why, if one cannot be started.
+async fn start_pool(artifact: &Artifact, workers: &WorkerConfig) -> Option<Arc<Pool>> {
     if workers.max_rss.is_some() && !cfg!(target_os = "linux") {
         warn!("--max-worker-rss is checked on Linux only; it is ignored here");
     }
     let command = WorkerCommand {
         program: workers.php.clone(),
-        args: vec![workers.script.clone().into_os_string()],
+        args: vec![artifact.worker_script().as_os_str().to_owned()],
     };
     let options = PoolOptions {
         request_timeout: workers.request_timeout,
         max_rss: workers.max_rss,
         ..PoolOptions::new(workers.count)
     };
-    let script = workers.script.display();
+    let script = artifact.worker_script().display();
     match Pool::start(command, options).await {
         Ok(pool) => {
-            info!(workers = workers.count.get(), %script, "PHP workers ready");
+            info!(
+                workers = workers.count.get(),
+                artifact = %artifact.dir().display(),
+                %script,
+                "PHP workers ready"
+            );
             Some(pool)
         }
         Err(error) => {

@@ -1,0 +1,128 @@
+//! The binary boots only from a valid artifact (plan gate 1): a missing,
+//! malformed, older or mismatched artifact, or one without its worker
+//! script, fails the start with exit code 1 before any worker boots. A
+//! relative artifact directory is found from the working directory, as
+//! `--artifact=build` in an image's working directory is. Needs `php` on
+//! the PATH and the Composer autoloader at the repository root.
+
+mod common;
+
+use std::time::Duration;
+
+use common::{Artifact, BIN, Runtime, find, get, logged};
+use ocean_artifact::{MANIFEST_FILE, OCEAN_VERSION};
+use tokio::process::Command;
+
+/// Runs the binary on `artifact` and returns the "cannot load the
+/// artifact" error it exits with.
+async fn refused(artifact: &Artifact) -> String {
+    let output = tokio::time::timeout(
+        Duration::from_secs(15),
+        Command::new(BIN)
+            .args(["--listen=127.0.0.1:0", "--workers=1", &artifact.arg()])
+            .output(),
+    )
+    .await
+    .expect("the runtime gives up within 15 s")
+    .expect("the binary runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    let failure = find(&stderr, "cannot load the artifact");
+    assert_eq!(failure.len(), 1, "{stderr}");
+    assert_eq!(failure[0]["level"], "ERROR", "{stderr}");
+    // Checked before the workers boot.
+    assert!(!logged(&stderr, "worker started"), "{stderr}");
+    assert!(!logged(&stderr, "listening"), "{stderr}");
+    failure[0]["error"]
+        .as_str()
+        .expect("the error is a string")
+        .to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invalid_artifact_fails_the_start_with_exit_code_1() {
+    // Nothing built.
+    let empty = Artifact::empty();
+    assert_eq!(
+        refused(&empty).await,
+        format!(
+            "no artifact in {}: manifest.json not found; build one with sea build",
+            empty.dir.display()
+        )
+    );
+
+    let artifact = Artifact::running("test-worker.php");
+    let manifest = artifact.dir.join(MANIFEST_FILE);
+    for (text, starts_with) in [
+        (
+            r#"{"format": 0}"#.to_owned(),
+            "the artifact has format 0, older than format 1 ".to_owned(),
+        ),
+        (
+            r#"{"format": 2}"#.to_owned(),
+            "the artifact has format 2, newer than format 1 ".to_owned(),
+        ),
+        (
+            r#"{"format": 1, "ocean": "0.0.9", "worker": "worker.php"}"#.to_owned(),
+            format!("the artifact was built by Ocean 0.0.9, this is Ocean {OCEAN_VERSION}; "),
+        ),
+        (
+            "{".to_owned(),
+            format!("invalid artifact manifest {}: ", manifest.display()),
+        ),
+        (
+            format!(r#"{{"format": 1, "ocean": "{OCEAN_VERSION}", "worker": "../worker.php"}}"#),
+            format!("invalid artifact manifest {}: ", manifest.display()),
+        ),
+        (
+            format!(r#"{{"format": 1, "ocean": "{OCEAN_VERSION}", "worker": "gone.php"}}"#),
+            format!(
+                "the worker script {} is not in the artifact",
+                artifact.dir.join("gone.php").display()
+            ),
+        ),
+    ] {
+        std::fs::write(&manifest, &text).expect("manifest written");
+        let error = refused(&artifact).await;
+        assert!(error.starts_with(&starts_with), "{text}: {error}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relative_artifact_is_found_from_the_working_directory() {
+    let artifact = Artifact::running("test-worker.php");
+    let parent = artifact.dir.parent().expect("a parent").to_owned();
+    let name = artifact
+        .dir
+        .file_name()
+        .expect("a name")
+        .to_string_lossy()
+        .into_owned();
+    let mut command = Command::new(BIN);
+    command
+        .current_dir(&parent)
+        .arg(format!("--artifact={name}"))
+        .args(["--threads=1", "--workers=1"]);
+    let runtime = Runtime::spawn(command, artifact).await;
+
+    let startup = runtime.startup_log.concat();
+    let ready = find(&startup, "PHP workers ready");
+    assert_eq!(ready.len(), 1, "{startup}");
+    assert_eq!(ready[0]["artifact"], name, "{startup}");
+    assert_eq!(
+        ready[0]["script"],
+        format!("{name}/worker.php"),
+        "{startup}"
+    );
+
+    let mut stream = runtime.connect().await;
+    let hello = get(&mut stream, "/hello").await;
+    assert_eq!(
+        (hello.status, hello.text().as_str()),
+        (200, "Hello, World!")
+    );
+
+    runtime.signal("TERM");
+    let (success, log) = runtime.wait().await;
+    assert!(success, "{log}");
+}

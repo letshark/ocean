@@ -6,14 +6,10 @@
 
 mod common;
 
-use std::path::Path;
-
 use common::{Runtime, alive, events, find, get, logged};
 
 async fn start() -> Runtime {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/app-worker.php");
-    let worker = format!("--worker={}", script.display());
-    Runtime::start(&["--threads=1", "--workers=1", worker.as_str()]).await
+    Runtime::start("app-worker.php", &["--threads=1", "--workers=1"]).await
 }
 
 #[tokio::test(flavor = "multi_thread")]

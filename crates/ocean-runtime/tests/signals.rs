@@ -7,14 +7,15 @@ mod common;
 use std::process::Stdio;
 use std::time::Duration;
 
-use common::{BIN, Runtime, events, find, get, logged};
+use common::{Artifact, BIN, Runtime, events, find, get, logged};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 
-const ARGS: &[&str] = &["--threads=1", "--drain-timeout=1"];
+const WORKER: &str = "test-worker.php";
+const ARGS: &[&str] = &["--threads=1", "--workers=1", "--drain-timeout=1"];
 
 async fn stops_cleanly_on(signal: &str) {
-    let runtime = Runtime::start(ARGS).await;
+    let runtime = Runtime::start(WORKER, ARGS).await;
     assert_eq!(runtime.listening["scheme"], "http", "{}", runtime.listening);
     let mut stream = runtime.connect().await;
     assert_eq!(get(&mut stream, "/healthz").await.status, 200);
@@ -50,7 +51,7 @@ async fn sigint_stops_the_runtime_with_exit_code_0() {
 async fn a_signal_right_after_startup_still_drains() {
     for round in 0..20 {
         for name in ["TERM", "INT"] {
-            let runtime = Runtime::start(ARGS).await;
+            let runtime = Runtime::start(WORKER, ARGS).await;
             // A waiting connection makes the accept branch win the first
             // round of the serve loop.
             let _connection = runtime.connect().await;
@@ -63,10 +64,12 @@ async fn a_signal_right_after_startup_still_drains() {
 
 #[tokio::test]
 async fn a_busy_address_fails_with_exit_code_1() {
-    let running = Runtime::start(ARGS).await;
+    let running = Runtime::start(WORKER, ARGS).await;
     let addr = running.addr;
+    let artifact = Artifact::running(WORKER);
     let output = Command::new(BIN)
         .arg(format!("--listen={addr}"))
+        .args(["--workers=1", &artifact.arg()])
         .output()
         .await
         .expect("the binary runs");
@@ -86,7 +89,7 @@ async fn a_busy_address_fails_with_exit_code_1() {
 
 #[tokio::test]
 async fn every_log_line_is_json_by_default() {
-    let runtime = Runtime::start(ARGS).await;
+    let runtime = Runtime::start(WORKER, ARGS).await;
     // Each startup line keeps its newline.
     let startup = runtime.startup_log.concat();
     runtime.signal("TERM");
@@ -102,8 +105,10 @@ async fn every_log_line_is_json_by_default() {
 
 #[tokio::test]
 async fn the_text_format_is_for_people() {
+    let artifact = Artifact::running(WORKER);
     let mut child = Command::new(BIN)
         .args(["--listen=127.0.0.1:0", "--threads=1", "--log-format=text"])
+        .args(["--workers=1", &artifact.arg()])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)

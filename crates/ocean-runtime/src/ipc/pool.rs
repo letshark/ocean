@@ -73,6 +73,9 @@ const READ_BUFFER: usize = 64 * 1024;
 /// split, so a worker cannot make the runtime buffer without bound.
 const MAX_STDERR_LINE: u64 = 16 * 1024;
 
+/// How `Ocean\Worker\Loop` starts the lines it writes to stderr.
+const LOOP_PREFIX: &str = "ocean-worker: ";
+
 /// How long a worker's last stderr lines may take to arrive after it ended.
 /// A process it started that keeps stderr open must not hold the pool up.
 const STDERR_GRACE: Duration = Duration::from_millis(500);
@@ -275,12 +278,29 @@ impl Worker {
             Err(_) => Err(BootError::NotReady(boot_timeout)),
         };
         if let Err(error) = ready {
-            // kill_on_drop ends the process. What it wrote to stderr is
-            // usually why it did not boot: let that reach the log first.
+            // A worker that closed its output is exiting: its status says
+            // how. One still running is not waited for.
+            let status = if matches!(error, BootError::Exited) {
+                tokio::time::timeout(STDERR_GRACE, child.wait())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            } else {
+                None
+            };
+            // kill_on_drop ends a process still running.
             drop(child);
+            // What it wrote to stderr is usually why it did not boot: it
+            // comes first.
             finish_stderr(stderr).await;
+            if let Some(status) = status {
+                warn!(worker = pid, %status, %error, "worker did not boot");
+            } else {
+                warn!(worker = pid, %error, "worker did not boot");
+            }
             return Err(PoolError::Boot(error));
         }
+        info!(worker = pid, "worker started");
 
         let dead = Arc::new(AtomicBool::new(false));
         let (kill, killed) = oneshot::channel();
@@ -355,8 +375,10 @@ fn left_request_unread(error: &PoolError) -> bool {
     matches!(error, PoolError::Io(error) if error.kind() == io::ErrorKind::ConnectionReset)
 }
 
-/// Logs each line of a worker's stderr as a warning: a worker that behaves
-/// writes nothing there, since its output goes through frames.
+/// Logs each line of a worker's stderr: as an error when `Ocean\Worker\Loop`
+/// wrote it (an uncaught exception, a response it could not send), which it
+/// marks with [`LOOP_PREFIX`]; as a warning otherwise, since a worker that
+/// behaves writes nothing there.
 async fn forward_stderr(pid: u32, stderr: ChildStderr) {
     let mut reader = BufReader::new(stderr);
     let mut line = Vec::new();
@@ -372,7 +394,9 @@ async fn forward_stderr(pid: u32, stderr: ChildStderr) {
         }
         let text = String::from_utf8_lossy(&line);
         let text = text.trim_end();
-        if !text.is_empty() {
+        if text.starts_with(LOOP_PREFIX) {
+            error!(target: "php", worker = pid, "{text}");
+        } else if !text.is_empty() {
             warn!(target: "php", worker = pid, "{text}");
         }
     }

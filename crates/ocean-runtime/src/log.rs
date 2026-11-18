@@ -89,20 +89,22 @@ where
 pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let message = info.payload_as_str().unwrap_or("a panic without a message");
-        let location = info.location().map(ToString::to_string);
+        let location = info
+            .location()
+            .map_or_else(|| "unknown".to_owned(), ToString::to_string);
         let thread = std::thread::current();
         let thread = thread.name().unwrap_or("unnamed");
         let backtrace = Backtrace::capture();
         if backtrace.status() == BacktraceStatus::Captured {
             tracing::error!(
                 target: "panic",
-                thread,
-                location = location.as_deref(),
+                %thread,
+                %location,
                 backtrace = %backtrace,
                 "{message}"
             );
         } else {
-            tracing::error!(target: "panic", thread, location = location.as_deref(), "{message}");
+            tracing::error!(target: "panic", %thread, %location, "{message}");
         }
     }));
 }

@@ -8,7 +8,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use common::{BIN, Runtime, events, find, get, logged};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 
 const ARGS: &[&str] = &["--threads=1", "--drain-timeout=1"];
@@ -129,4 +129,22 @@ async fn the_text_format_is_for_people() {
         "{listening}"
     );
     assert!(listening.trim_end().ends_with(" threads=1"), "{listening}");
+
+    // Values print as they read: signal=SIGTERM, not signal="SIGTERM".
+    let pid = child.id().expect("running");
+    let status = std::process::Command::new("bash")
+        .args(["-c", &format!("kill -TERM {pid}")])
+        .status()
+        .expect("bash runs");
+    assert!(status.success());
+    let mut rest = String::new();
+    tokio::time::timeout(Duration::from_secs(10), stderr.read_to_string(&mut rest))
+        .await
+        .expect("the runtime stops within 10 s")
+        .expect("readable");
+    assert!(
+        rest.contains(" INFO ocean_runtime: shutting down signal=SIGTERM\n"),
+        "{rest}"
+    );
+    assert!(!rest.contains('{') && !rest.contains('"'), "{rest}");
 }

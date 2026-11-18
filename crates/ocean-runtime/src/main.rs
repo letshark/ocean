@@ -140,7 +140,7 @@ fn listen_for(name: &'static str, kind: SignalKind) -> Option<Signal> {
     match signal(kind) {
         Ok(stream) => Some(stream),
         Err(error) => {
-            error!(signal = name, %error, "cannot listen for the signal");
+            error!(signal = %name, %error, "cannot listen for the signal");
             None
         }
     }
@@ -162,5 +162,5 @@ async fn shutdown_signal(terminate: Option<Signal>, interrupt: Option<Signal>) {
         () = received(terminate) => "SIGTERM",
         () = received(interrupt) => "SIGINT",
     };
-    info!(signal = name, "shutting down");
+    info!(signal = %name, "shutting down");
 }

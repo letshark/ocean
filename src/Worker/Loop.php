@@ -116,6 +116,10 @@ final readonly class Loop
         );
     }
 
+    /**
+     * Writes one line to the log. The runtime logs lines that start with
+     * "ocean-worker: " as errors, and any other stderr line as a warning.
+     */
     private function report(string $message): void
     {
         @fwrite($this->log, "ocean-worker: {$message}\n");

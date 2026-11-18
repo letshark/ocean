@@ -32,6 +32,10 @@ async fn requests_reach_php_and_answers_come_back() {
     let ready = find(&startup, "PHP workers ready");
     assert_eq!(ready.len(), 1, "{startup}");
     assert_eq!(ready[0]["workers"], 2, "{startup}");
+    // Each worker is announced with its pid before the pool is ready.
+    let started = find(&startup, "worker started");
+    assert_eq!(started.len(), 2, "{startup}");
+    assert_ne!(started[0]["worker"], started[1]["worker"], "{startup}");
     assert!(
         ready[0]["script"]
             .as_str()
@@ -141,7 +145,22 @@ async fn worker_failures_become_502_and_504() {
     assert_eq!(gone.len(), 3, "/crash, /raw?status=99 and /sleep:\n{log}");
     assert_eq!(gone[1]["worker"], pid, "{log}");
     assert_eq!(gone[2]["message"], "worker killed", "/sleep:\n{log}");
-    assert_eq!(find(&log, "worker replaced").len(), 3, "{log}");
+
+    // Each replacement was announced when it started, so every pid in the
+    // log can be traced to its start.
+    let replaced = find(&log, "worker replaced");
+    assert_eq!(replaced.len(), 3, "{log}");
+    let started: Vec<_> = find(&log, "worker started")
+        .iter()
+        .map(|event| event["worker"].clone())
+        .collect();
+    for replacement in &replaced {
+        assert!(
+            started.contains(&replacement["replacement"]),
+            "{replacement} was not announced:\n{log}"
+        );
+    }
+    assert_eq!(said["worker"], replaced[0]["replacement"], "{log}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -206,12 +225,17 @@ async fn a_shutdown_finishes_requests_then_stops_the_workers() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_that_cannot_boot_fails_the_start_with_exit_code_1() {
     let fails = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/boot-fails.php");
-    for (script, why) in [
+    for (script, why, status) in [
         (
             Path::new("/nonexistent/worker.php"),
             "Could not open input file: /nonexistent/worker.php",
+            "exit status: 1",
         ),
-        (fails.as_path(), "boot-fails: the application cannot start"),
+        (
+            fails.as_path(),
+            "boot-fails: the application cannot start",
+            "exit status: 3",
+        ),
     ] {
         let output = tokio::time::timeout(
             Duration::from_secs(15),
@@ -243,5 +267,16 @@ async fn a_worker_that_cannot_boot_fails_the_start_with_exit_code_1() {
         assert_eq!(said.len(), 1, "{stderr}");
         assert_eq!(said[0]["target"], "php", "{stderr}");
         assert!(said[0]["worker"].is_u64(), "{stderr}");
+
+        // Then the runtime says which worker it was and how it exited.
+        let did_not_boot = find(&stderr, "worker did not boot");
+        assert_eq!(did_not_boot.len(), 1, "{stderr}");
+        assert_eq!(did_not_boot[0]["worker"], said[0]["worker"], "{stderr}");
+        assert_eq!(did_not_boot[0]["status"], status, "{stderr}");
+        assert_eq!(
+            did_not_boot[0]["error"], "it exited before reporting ready",
+            "{stderr}"
+        );
+        assert!(!logged(&stderr, "worker started"), "{stderr}");
     }
 }

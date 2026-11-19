@@ -1,9 +1,11 @@
 //! A runtime whose replacement workers cannot boot: here because the
 //! artifact was rebuilt under it, so a new worker loads another build. A
 //! request is answered 503 at once instead of waiting for a worker that
-//! never comes, the pool retries with a growing pause and says what to do,
-//! and it serves again once a worker boots. Needs `php` on the PATH and the
-//! Composer autoloader at the repository root.
+//! never comes, with `Retry-After` and one log line rather than one per
+//! request; the pool retries with a growing pause and says what to do, and
+//! it serves again once a worker boots. With a worker left, requests are
+//! served as usual while the other one fails to boot. Needs `php` on the
+//! PATH and the Composer autoloader at the repository root.
 
 mod common;
 
@@ -31,6 +33,12 @@ async fn a_pool_that_cannot_boot_answers_503_backs_off_and_recovers() {
     let asked = Instant::now();
     let reply = get(&mut stream, "/hello").await;
     assert_eq!(reply.status, 503, "{}", reply.text());
+    // When to retry: the next attempt to boot a worker, in whole seconds.
+    let retry_after: u64 = reply.header("retry-after")[0]
+        .parse()
+        .expect("whole seconds");
+    assert!((1..=30).contains(&retry_after), "{retry_after}");
+    let mut refused_requests = 1;
     assert!(
         asked.elapsed() < Duration::from_secs(3),
         "{:?}",
@@ -50,6 +58,7 @@ async fn a_pool_that_cannot_boot_answers_503_backs_off_and_recovers() {
             break;
         }
         assert_eq!(status, 503);
+        refused_requests += 1;
         assert!(Instant::now() < deadline, "no worker within 10 s");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -72,8 +81,38 @@ async fn a_pool_that_cannot_boot_answers_503_backs_off_and_recovers() {
             "{log}"
         );
     }
+    // Many refusals within the interval, one line.
+    assert!(refused_requests > 3, "{refused_requests}");
     let refused = find(&log, "no PHP worker is ready, answering 503");
-    assert!(!refused.is_empty(), "{log}");
+    assert_eq!(refused.len(), 1, "{log}");
     assert_eq!(refused[0]["level"], "WARN", "{log}");
+    assert_eq!(refused[0]["refused"], 1, "{log}");
     assert_eq!(find(&log, "worker replaced").len(), 1, "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_left_keeps_serving_while_the_other_fails_to_boot() {
+    let artifact = Artifact::running_after(PRELUDE, "test-worker.php");
+    let rebuilt = artifact.dir.join("rebuilt");
+    let runtime = Runtime::start_artifact(artifact, &["--threads=2", "--workers=2"]).await;
+    let mut stream = runtime.connect().await;
+
+    std::fs::write(&rebuilt, "").expect("marker written");
+    assert_eq!(get(&mut stream, "/crash").await.status, 502);
+    // The other worker answers; nothing is refused.
+    for _ in 0..10 {
+        assert_eq!(get(&mut stream, "/hello").await.status, 200);
+    }
+    assert_eq!(get(&mut stream, "/readyz").await.status, 200);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    std::fs::remove_file(&rebuilt).expect("marker removed");
+
+    runtime.signal("TERM");
+    let (success, log) = runtime.wait().await;
+    assert!(success, "{log}");
+    assert!(!find(&log, "cannot replace the worker").is_empty(), "{log}");
+    assert!(
+        find(&log, "no PHP worker is ready, answering 503").is_empty(),
+        "{log}"
+    );
 }

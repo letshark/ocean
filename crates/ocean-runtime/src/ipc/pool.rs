@@ -72,6 +72,21 @@ const MAX_RESPAWN_BACKOFF: Duration = Duration::from_secs(30);
 /// boot at all.
 const BOOT_CHECK: Duration = Duration::from_millis(250);
 
+/// While requests are refused for want of a worker, at most one log line
+/// per this interval says so, with the count since the last one.
+const REFUSED_LOG_EVERY: Duration = Duration::from_secs(30);
+
+/// What the pool knows while replacements fail to boot.
+#[derive(Debug, Default)]
+struct Outage {
+    /// When the next attempt to boot a replacement is due.
+    next_attempt: Option<Instant>,
+    /// Requests refused since the last log line about them.
+    refused: u64,
+    /// When that line was written.
+    logged_at: Option<Instant>,
+}
+
 /// Attempts for a request whose worker was found dead before it read it.
 const MAX_ATTEMPTS: usize = 3;
 
@@ -554,6 +569,7 @@ pub struct Pool {
     restarts: Mutex<RestartStats>,
     /// Set while replacements fail to boot; cleared when one succeeds.
     boot_failing: AtomicBool,
+    outage: Mutex<Outage>,
 }
 
 impl Pool {
@@ -578,6 +594,7 @@ impl Pool {
             admitted: AtomicUsize::new(0),
             restarts: Mutex::new(RestartStats::default()),
             boot_failing: AtomicBool::new(false),
+            outage: Mutex::new(Outage::default()),
         });
 
         let mut boots = JoinSet::new();
@@ -761,6 +778,7 @@ impl Pool {
                 match Worker::spawn(&self).await {
                     Ok(worker) => {
                         self.boot_failing.store(false, Ordering::Release);
+                        *self.lock_outage() = Outage::default();
                         let took = lost_at.elapsed();
                         info!(
                             worker = pid,
@@ -790,12 +808,46 @@ impl Pool {
                         } else {
                             error!(worker = pid, %error, retry_in = ?backoff, "cannot replace the worker");
                         }
+                        self.lock_outage().next_attempt = Some(Instant::now() + backoff);
                         tokio::time::sleep(backoff).await;
                         backoff = (backoff * 2).min(MAX_RESPAWN_BACKOFF);
                     }
                 }
             }
         })
+    }
+
+    /// While replacements fail to boot, how long until the next attempt:
+    /// what a refused client is told to wait (`Retry-After`).
+    #[must_use]
+    pub fn retry_after(&self) -> Option<Duration> {
+        if !self.boot_failing.load(Ordering::Acquire) {
+            return None;
+        }
+        let next = self.lock_outage().next_attempt?;
+        Some(next.saturating_duration_since(Instant::now()))
+    }
+
+    /// Counts a request refused for want of a worker. Returns the count to
+    /// log when a line is due: for the first refusal, then at most once per
+    /// [`REFUSED_LOG_EVERY`], so an outage under traffic does not write a
+    /// line per request.
+    #[must_use]
+    pub fn note_refused(&self) -> Option<u64> {
+        let mut outage = self.lock_outage();
+        outage.refused += 1;
+        let due = outage
+            .logged_at
+            .is_none_or(|at| at.elapsed() >= REFUSED_LOG_EVERY);
+        if !due {
+            return None;
+        }
+        outage.logged_at = Some(Instant::now());
+        Some(std::mem::take(&mut outage.refused))
+    }
+
+    fn lock_outage(&self) -> MutexGuard<'_, Outage> {
+        self.outage.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn lock_idle(&self) -> MutexGuard<'_, Vec<Worker>> {

@@ -26,7 +26,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
-use hyper::header::{ALLOW, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue};
+use hyper::header::{ALLOW, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use hyper::server::conn::{http1, http2};
 use hyper::service::{Service, service_fn};
 use hyper::{Method, Request, Response, StatusCode, Uri};
@@ -290,8 +290,24 @@ async fn php(
             text(StatusCode::BAD_GATEWAY, "Bad Gateway\n")
         }),
         Err(PoolError::NoWorker) => {
-            warn!(request = id, %method, %uri, "no PHP worker is ready, answering 503");
-            text(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable\n")
+            if let Some(refused) = pool.note_refused() {
+                warn!(
+                    request = id,
+                    %method,
+                    %uri,
+                    refused,
+                    "no PHP worker is ready, answering 503"
+                );
+            }
+            let mut response = text(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable\n");
+            if let Some(wait) = pool.retry_after() {
+                // Whole seconds, at least 1: when the next worker may boot.
+                let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+                response
+                    .headers_mut()
+                    .insert(RETRY_AFTER, HeaderValue::from(seconds.max(1)));
+            }
+            response
         }
         Err(PoolError::Closed) => text(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable\n"),
         Err(PoolError::Timeout) => {

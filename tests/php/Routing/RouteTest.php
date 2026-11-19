@@ -7,7 +7,8 @@ namespace Ocean\Tests\Routing;
 use Ocean\Artifact\Routes;
 use Ocean\Routing\Route;
 use Ocean\TestApps\Hello\Hello;
-use Ocean\TestApps\Hello\Orders\ShowOrder;
+use Ocean\TestApps\Hello\Orders\PlaceOrder\PlaceOrderAction;
+use Ocean\TestApps\Hello\Orders\ShowOrder\ShowOrderAction;
 use Ocean\TestApps\Hello\Tags\ShowTagPage;
 use Ocean\Worker\Frame\RequestFrame;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -33,7 +34,8 @@ final class RouteTest extends TestCase
     public function testTheHelloAppDeclaresItsRoutes(): void
     {
         self::assertSame([['GET', '/hello']], self::routesOf(Hello::class));
-        self::assertSame([['GET', '/orders/{id}'], ['GET', '/o/{id}']], self::routesOf(ShowOrder::class));
+        self::assertSame([['GET', '/orders/{id}'], ['GET', '/o/{id}']], self::routesOf(ShowOrderAction::class));
+        self::assertSame([['POST', '/orders']], self::routesOf(PlaceOrderAction::class));
         self::assertSame([['GET', '/tags/{tag}/{page}']], self::routesOf(ShowTagPage::class));
     }
 
@@ -42,9 +44,12 @@ final class RouteTest extends TestCase
         $routes = new Routes();
 
         self::assertSame('Hello from an Action', $routes->handle(self::request(0, []))->body);
-        self::assertSame('order 42 (int)', $routes->handle(self::request(1, [42]))->body);
-        self::assertSame('order 7 (int)', $routes->handle(self::request(2, [7]))->body);
+        self::assertSame('{"id":42,"quantity":2}', $routes->handle(self::request(1, [42]))->body);
+        self::assertSame(410, $routes->handle(self::request(2, [7]))->status);
         self::assertSame('tag café, page 3', $routes->handle(self::request(3, ['café', 3]))->body);
+
+        $placed = $routes->handle(new RequestFrame(1, 4, [], 'POST', '/orders', [], '{"quantity":3}'));
+        self::assertSame([201, '{"id":100,"quantity":3}'], [$placed->status, $placed->body]);
     }
 
     public function testARouteOrParameterTheBuildDoesNotKnowIsALogicError(): void
@@ -54,7 +59,7 @@ final class RouteTest extends TestCase
         // An unknown id; a type, a count or an order the Action does not
         // take, including an extra parameter for an Action that takes none,
         // as a swapped table sends it.
-        foreach ([[4, []], [1, ['42']], [3, [3, 'café']], [1, []], [1, [1, 2]], [0, [42]]] as [$route, $params]) {
+        foreach ([[5, []], [1, ['42']], [3, [3, 'café']], [1, []], [1, [1, 2]], [0, [42]], [4, [1]]] as [$route, $params]) {
             try {
                 $routes->handle(self::request($route, $params));
                 self::fail("route {$route} was answered");

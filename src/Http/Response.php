@@ -14,8 +14,9 @@ use Ocean\Worker\Frame\ResponseFrame;
  *     Response::text('order 7 was cancelled', 410)
  *     Response::empty()->withHeader('location', '/orders/42')
  *
- * The runtime sets `content-length` and the connection headers itself and
- * drops any the response sets.
+ * The status must be 100 to 599 (RFC 9110); the worker answers 500 for
+ * any other when it sends the response. The runtime sets `content-length`
+ * and the connection headers itself and drops any the response sets.
  */
 final readonly class Response
 {
@@ -32,6 +33,12 @@ final readonly class Response
     public static function text(string $body, int $status = 200): self
     {
         return new self($status, [['content-type', 'text/plain; charset=utf-8']], $body);
+    }
+
+    /** An HTML body, UTF-8, sent as it is: escaping is the caller's. */
+    public static function html(string $body, int $status = 200): self
+    {
+        return new self($status, [['content-type', 'text/html; charset=utf-8']], $body);
     }
 
     /**
@@ -55,8 +62,25 @@ final readonly class Response
         return new self($status, [], '');
     }
 
-    /** This response with one more header, after the ones it has. */
+    /**
+     * This response with header $name set to $value: any header of that
+     * name, compared without case, is replaced, as in PSR-7.
+     */
     public function withHeader(string $name, string $value): self
+    {
+        $others = array_values(array_filter(
+            $this->headers,
+            static fn (array $header): bool => strcasecmp($header[0], $name) !== 0,
+        ));
+
+        return new self($this->status, [...$others, [$name, $value]], $this->body);
+    }
+
+    /**
+     * This response with one more header after the ones it has, for the
+     * headers that repeat, such as `set-cookie`.
+     */
+    public function withAddedHeader(string $name, string $value): self
     {
         return new self($this->status, [...$this->headers, [$name, $value]], $this->body);
     }

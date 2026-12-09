@@ -21,7 +21,7 @@ enum FrameError
     case TrailingBytes;
     /** A route parameter of an unknown kind, or an int that is not one. */
     case InvalidParameter;
-    /** A response status outside 100-999. */
+    /** A response status outside 100-599. */
     case InvalidStatus;
     /** The stream ended inside a frame. */
     case StreamEnded;

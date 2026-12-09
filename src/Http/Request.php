@@ -10,9 +10,10 @@ use Ocean\Worker\Frame\RequestFrame;
  * An HTTP request as an Action receives it: the method, the path and query
  * as the client sent them, the headers and the body. The runtime has
  * matched the route already; the route's parameters reach the Action as
- * typed arguments of its `__invoke`, not through this object.
+ * typed arguments of its `__invoke`, decoded, not through this object.
  *
- * Header values and the body are bytes: nothing here assumes UTF-8.
+ * `path` and `query` are as sent, still percent-encoded. Header values and
+ * the body are bytes: nothing here assumes UTF-8.
  */
 final readonly class Request
 {
@@ -66,14 +67,36 @@ final readonly class Request
     }
 
     /**
-     * The value of query parameter $name, decoded; null when absent or when
-     * it is not a single value (`a[]=1`, `a[b]=1`).
+     * The first value of query parameter $name, decoded; null when absent.
+     *
+     * Names are matched as written, after decoding: `user.name` stays
+     * `user.name` and `list[]` stays `list[]` (PHP's `parse_str` would
+     * rename the one and nest the other).
      */
     public function queryParam(string $name): ?string
     {
-        parse_str($this->query, $params);
-        $value = $params[$name] ?? null;
+        return $this->queryValues($name)[0] ?? null;
+    }
 
-        return \is_string($value) ? $value : null;
+    /**
+     * Every value of query parameter $name, decoded, in order (`a=1&a=2`
+     * gives both).
+     *
+     * @return list<string>
+     */
+    public function queryValues(string $name): array
+    {
+        $values = [];
+        foreach (explode('&', $this->query) as $pair) {
+            if ($pair === '') {
+                continue;
+            }
+            [$key, $value] = str_contains($pair, '=') ? explode('=', $pair, 2) : [$pair, ''];
+            if (urldecode($key) === $name) {
+                $values[] = urldecode($value);
+            }
+        }
+
+        return $values;
     }
 }

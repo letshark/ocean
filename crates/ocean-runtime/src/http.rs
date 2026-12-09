@@ -348,8 +348,11 @@ fn worker_headers(headers: &HeaderMap, uri: &Uri) -> Vec<(Bytes, Bytes)> {
 /// Builds the HTTP response from a worker's response. Hop-by-hop headers
 /// are dropped; a status outside 100-999 or an invalid header is refused.
 fn into_http(response: frame::Response) -> Result<Response<Full<Bytes>>, String> {
-    let status =
-        StatusCode::from_u16(response.status).map_err(|_| format!("status {}", response.status))?;
+    // RFC 9110 defines 100 to 599; hyper would send any three digits.
+    let status = StatusCode::from_u16(response.status)
+        .ok()
+        .filter(|status| status.as_u16() <= 599)
+        .ok_or_else(|| format!("status {}", response.status))?;
     let mut http = Response::new(Full::new(response.body));
     *http.status_mut() = status;
     let headers = http.headers_mut();
@@ -466,7 +469,10 @@ mod tests {
     #[test]
     fn an_invalid_worker_response_is_refused() {
         assert!(into_http(worker_response(99, &[])).is_err());
+        assert!(into_http(worker_response(600, &[])).is_err());
+        assert!(into_http(worker_response(999, &[])).is_err());
         assert!(into_http(worker_response(1000, &[])).is_err());
+        assert!(into_http(worker_response(599, &[])).is_ok());
         assert!(into_http(worker_response(200, &[("bad name", b"x")])).is_err());
         assert!(into_http(worker_response(200, &[("x-bad", b"a\nb")])).is_err());
     }

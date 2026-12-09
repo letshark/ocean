@@ -172,14 +172,15 @@ final class CodecTest extends TestCase
     {
         yield 'below 100' => [99, false];
         yield 'lowest' => [100, true];
-        yield 'highest' => [999, true];
+        yield 'highest' => [599, true];
+        yield 'above the range of RFC 9110' => [600, false];
         yield 'four digits' => [1000, false];
         yield 'wraps around a u16' => [65536 + 200, false];
         yield 'negative' => [-200, false];
     }
 
     #[DataProvider('statuses')]
-    public function testAcceptsOnlyStatusesFrom100To999(int $status, bool $accepted): void
+    public function testAcceptsOnlyStatusesFrom100To599(int $status, bool $accepted): void
     {
         $result = Codec::encodeResponse(1, new ResponseFrame($status, [], ''));
 

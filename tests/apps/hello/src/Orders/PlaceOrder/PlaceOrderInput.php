@@ -23,7 +23,7 @@ final readonly class PlaceOrderInput
     public static function fromJson(string $body): Result
     {
         try {
-            $data = json_decode($body, true, 4, \JSON_THROW_ON_ERROR);
+            $data = json_decode($body, true, 512, \JSON_THROW_ON_ERROR);
         } catch (\JsonException) {
             return Result::err(PlaceOrderError::NotJson);
         }

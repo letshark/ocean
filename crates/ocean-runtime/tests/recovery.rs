@@ -34,9 +34,14 @@ async fn a_pool_that_cannot_boot_answers_503_backs_off_and_recovers() {
     let reply = get(&mut stream, "/hello").await;
     assert_eq!(reply.status, 503, "{}", reply.text());
     // When to retry: the next attempt to boot a worker, in whole seconds.
-    let retry_after: u64 = reply.header("retry-after")[0]
-        .parse()
-        .expect("whole seconds");
+    let retry_after = reply.header("retry-after");
+    assert_eq!(
+        retry_after.len(),
+        1,
+        "one Retry-After header:\n{}",
+        reply.head
+    );
+    let retry_after: u64 = retry_after[0].parse().expect("whole seconds");
     assert!((1..=30).contains(&retry_after), "{retry_after}");
     let mut refused_requests = 1;
     assert!(
@@ -87,6 +92,11 @@ async fn a_pool_that_cannot_boot_answers_503_backs_off_and_recovers() {
     assert_eq!(refused.len(), 1, "{log}");
     assert_eq!(refused[0]["level"], "WARN", "{log}");
     assert_eq!(refused[0]["refused"], 1, "{log}");
+    // The rest are counted when the pool recovers: every refusal is in the
+    // log.
+    let rest = find(&log, "requests answered 503 while no PHP worker was ready");
+    assert_eq!(rest.len(), 1, "{log}");
+    assert_eq!(rest[0]["refused"], refused_requests - 1, "{log}");
     assert_eq!(find(&log, "worker replaced").len(), 1, "{log}");
 }
 

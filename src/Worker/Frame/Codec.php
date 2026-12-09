@@ -64,7 +64,7 @@ final readonly class Codec
      */
     public static function encodeResponse(int $requestId, ResponseFrame $response): Result
     {
-        if ($response->status < 100 || $response->status > 999) {
+        if ($response->status < 100 || $response->status > 599) {
             return Result::err(FrameError::InvalidStatus);
         }
 

@@ -40,15 +40,35 @@ final class RequestTest extends TestCase
         self::assertSame([], $request->headerValues('cookie'));
     }
 
-    public function testReadsSingleQueryParameters(): void
+    public function testReadsQueryParametersAsWritten(): void
     {
-        $request = Request::fromFrame(new RequestFrame(1, 0, [], 'GET', '/?q=kopi+laut&x=%2F&list[]=1&map[a]=2&empty=', [], ''));
+        $request = Request::fromFrame(new RequestFrame(
+            1,
+            0,
+            [],
+            'GET',
+            '/?q=kopi+laut&x=%2F&list[]=1&list[]=2&user.name=x&a%20b=c&empty=&flag&a=1&a=2&&e=%C3%A9',
+            [],
+            '',
+        ));
 
         self::assertSame('kopi laut', $request->queryParam('q'));
         self::assertSame('/', $request->queryParam('x'));
         self::assertSame('', $request->queryParam('empty'));
-        self::assertNull($request->queryParam('list'));
-        self::assertNull($request->queryParam('map'));
+        self::assertSame('', $request->queryParam('flag'));
+        self::assertSame('x', $request->queryParam('user.name'));
+        self::assertNull($request->queryParam('user_name'));
+        self::assertSame('c', $request->queryParam('a b'));
+        self::assertSame('é', $request->queryParam('e'));
+        self::assertSame(['1', '2'], $request->queryValues('list[]'));
+        self::assertSame('1', $request->queryParam('a'));
+        self::assertSame(['1', '2'], $request->queryValues('a'));
         self::assertNull($request->queryParam('missing'));
+        self::assertSame([], $request->queryValues('missing'));
+    }
+
+    public function testThePathIsAsSent(): void
+    {
+        self::assertSame('/p/%31', Request::fromFrame(new RequestFrame(1, 0, [], 'GET', '/p/%31?x=1', [], ''))->path);
     }
 }

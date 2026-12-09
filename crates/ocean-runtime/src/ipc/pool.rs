@@ -778,7 +778,15 @@ impl Pool {
                 match Worker::spawn(&self).await {
                     Ok(worker) => {
                         self.boot_failing.store(false, Ordering::Release);
-                        *self.lock_outage() = Outage::default();
+                        let unreported = std::mem::take(&mut *self.lock_outage()).refused;
+                        if unreported > 0 {
+                            // The refusals since the last line, so the log
+                            // accounts for every one of them.
+                            warn!(
+                                refused = unreported,
+                                "requests answered 503 while no PHP worker was ready"
+                            );
+                        }
                         let took = lost_at.elapsed();
                         info!(
                             worker = pid,

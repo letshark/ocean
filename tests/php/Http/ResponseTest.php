@@ -38,12 +38,33 @@ final class ResponseTest extends TestCase
         Response::json(['bytes' => "\xff"]);
     }
 
+    public function testHtml(): void
+    {
+        $response = Response::html('<p>hi</p>', 201);
+
+        self::assertSame([201, [['content-type', 'text/html; charset=utf-8']], '<p>hi</p>'], [$response->status, $response->headers, $response->body]);
+    }
+
+    public function testWithHeaderReplacesTheHeaderWhateverItsCase(): void
+    {
+        $response = Response::text('hi')
+            ->withAddedHeader('Set-Cookie', 'a=1')
+            ->withHeader('Content-Type', 'text/html; charset=utf-8')
+            ->withHeader('x-one', '1')
+            ->withHeader('X-ONE', '2');
+
+        self::assertSame(
+            [['Set-Cookie', 'a=1'], ['Content-Type', 'text/html; charset=utf-8'], ['X-ONE', '2']],
+            $response->headers,
+        );
+    }
+
     public function testEmptyAndHeadersInOrder(): void
     {
         $response = Response::empty()
             ->withHeader('location', '/orders/42')
-            ->withHeader('set-cookie', 'a=1')
-            ->withHeader('set-cookie', 'b=2');
+            ->withAddedHeader('set-cookie', 'a=1')
+            ->withAddedHeader('set-cookie', 'b=2');
 
         self::assertSame(204, $response->status);
         self::assertSame('', $response->body);

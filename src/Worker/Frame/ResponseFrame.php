@@ -10,7 +10,7 @@ namespace Ocean\Worker\Frame;
 final readonly class ResponseFrame
 {
     /**
-     * @param int                         $status  100-999; Codec::encodeResponse() refuses others
+     * @param int                         $status  100-599 (RFC 9110); Codec::encodeResponse() refuses others
      * @param list<array{string, string}> $headers name/value pairs in order, repeats kept
      */
     public function __construct(

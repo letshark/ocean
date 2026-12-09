@@ -4,14 +4,17 @@ declare(strict_types=1);
 
 namespace Ocean\TestApps\Hello\Orders\Infra;
 
+use Ocean\Di\Binds;
 use Ocean\TestApps\Hello\Orders\Domain\Order;
 use Ocean\TestApps\Hello\Orders\Domain\OrderRepository;
 
 /**
  * An adapter for the tests: order 42 is open, order 7 cancelled, and a new
  * order gets id 100. It keeps nothing between requests, since a worker must
- * not carry state from one request to the next.
+ * not carry state from one request to the next. The container hands it out
+ * wherever an OrderRepository is asked for.
  */
+#[Binds(OrderRepository::class)]
 final readonly class InMemoryOrderRepository implements OrderRepository
 {
     public function find(int $id): ?Order

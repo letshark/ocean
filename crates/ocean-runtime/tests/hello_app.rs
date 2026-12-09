@@ -2,14 +2,18 @@
 //! and an order slice in Action-Domain-Responder form, served from its
 //! artifact (`tests/apps/hello/artifact`, in the shape `sea build` will
 //! generate) with the manifest written from the same route list. The
-//! runtime matches the route, PHP calls the Action of that route id with
-//! typed parameters (and the Request, for an Action that asks), and the
-//! Responder's answer goes back. Needs `php` on the PATH and the Composer
-//! autoloader at the repository root.
+//! runtime matches the route, PHP takes the Action of that route id from
+//! the compiled container (booted from the environment at worker start)
+//! and calls it with typed parameters (and the Request, for an Action that
+//! asks), and the Responder's answer goes back. Needs `php` on the PATH
+//! and the Composer autoloader at the repository root.
 
 mod common;
 
-use common::{Artifact, Runtime, get, send_body};
+use std::time::Duration;
+
+use common::{Artifact, BIN, Runtime, find, get, logged, send_body};
+use tokio::process::Command;
 
 /// The table `sea build` would compile from the attributes, in the order of
 /// `tests/apps/hello/artifact/Routes.php`.
@@ -37,9 +41,47 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// The environment the hello app's `#[Env]` parameters read.
+const ENV: &[(&str, &str)] = &[("HELLO_GREETING", "Hello"), ("HELLO_MAX_QUANTITY", "100")];
+
+/// The runtime binary on `artifact`, with the given environment (and none
+/// of `ENV` beyond it) passed on to its workers.
+fn command(artifact: &Artifact, env: &[(&str, &str)]) -> Command {
+    let mut command = Command::new(BIN);
+    command
+        .arg(artifact.arg())
+        .args(["--threads=1", "--workers=1"]);
+    for (name, _) in ENV {
+        command.env_remove(name);
+    }
+    command.envs(env.iter().copied());
+    command
+}
+
+fn artifact(build: &str) -> Artifact {
+    Artifact::for_app("tests/apps/hello/artifact/worker.php", build, ROUTES)
+}
+
 async fn start() -> Runtime {
-    let artifact = Artifact::for_app("tests/apps/hello/artifact/worker.php", "hello-1", ROUTES);
-    Runtime::start_artifact(artifact, &["--threads=1", "--workers=1"]).await
+    let artifact = artifact("hello-1");
+    Runtime::spawn(command(&artifact, ENV), artifact).await
+}
+
+/// Runs the binary until it gives up starting, and returns its log.
+async fn failed_start(mut command: Command) -> String {
+    let output = tokio::time::timeout(
+        Duration::from_secs(15),
+        command
+            .arg("--listen=127.0.0.1:0")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("the runtime gives up within 15 s")
+    .expect("the binary runs");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    stderr
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -48,6 +90,10 @@ async fn actions_answer_their_routes_with_typed_parameters() {
     let mut stream = runtime.connect().await;
 
     for (path, status, body) in [
+        // The greeting from the environment, the name from this request:
+        // a request-scoped service, built per request.
+        ("/hello", 200, "Hello from an Action"),
+        ("/hello?name=Ocean", 200, "Hello from Ocean"),
         ("/hello", 200, "Hello from an Action"),
         ("/orders/42", 200, r#"{"id":42,"quantity":2}"#),
         ("/orders/0042", 200, r#"{"id":42,"quantity":2}"#),
@@ -98,21 +144,37 @@ async fn actions_answer_their_routes_with_typed_parameters() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_app_refuses_to_serve_another_build() {
-    let artifact = Artifact::for_app("tests/apps/hello/artifact/worker.php", "hello-2", ROUTES);
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        tokio::process::Command::new(common::BIN)
-            .args(["--listen=127.0.0.1:0", "--workers=1", &artifact.arg()])
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .expect("the runtime gives up within 15 s")
-    .expect("the binary runs");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    let artifact = artifact("hello-2");
+    let stderr = failed_start(command(&artifact, ENV)).await;
     assert!(
         stderr.contains("it loaded build hello-1, the runtime serves build hello-2"),
         "{stderr}"
     );
+}
+
+/// A variable an `#[Env]` parameter needs is missing or malformed: the
+/// container does not boot, the worker says why, and the runtime does not
+/// start serving.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_without_its_environment_does_not_boot() {
+    for (env, why) in [
+        (
+            &[("HELLO_MAX_QUANTITY", "100")][..],
+            "ocean-worker: cannot boot: the environment variable HELLO_GREETING is not set",
+        ),
+        (
+            &[("HELLO_GREETING", "Hello"), ("HELLO_MAX_QUANTITY", "many")],
+            "ocean-worker: cannot boot: the environment variable HELLO_MAX_QUANTITY is not an \
+             integer",
+        ),
+    ] {
+        let artifact = artifact("hello-1");
+        let stderr = failed_start(command(&artifact, env)).await;
+        let said = find(&stderr, why);
+        assert_eq!(said.len(), 1, "{stderr}");
+        assert_eq!(said[0]["level"], "ERROR", "{stderr}");
+        assert_eq!(said[0]["target"], "php", "{stderr}");
+        assert_eq!(find(&stderr, "worker did not boot").len(), 1, "{stderr}");
+        assert!(!logged(&stderr, "listening"), "{stderr}");
+    }
 }

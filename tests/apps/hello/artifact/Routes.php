@@ -5,8 +5,9 @@ declare(strict_types=1);
 // The request handler of the hello app's artifact, in the shape `sea build`
 // will generate (plan step 14); written by hand until then. Route N here is
 // route N of the manifest's table, which the tests write from the same
-// list: each route builds its Action (the container of step 12 will do
-// that part) and calls __invoke with the route's parameters in path order,
+// list: each route takes its Action from the container (Container.php),
+// worker-scoped as a property, request-scoped from a method given the
+// Request, and calls __invoke with the route's parameters in path order,
 // and the Request first when the Action asks for it. No reflection, no
 // lookup by name: the build resolved every class.
 //
@@ -21,13 +22,8 @@ namespace Ocean\Artifact;
 use Ocean\Http\Request;
 use Ocean\Http\Response;
 use Ocean\TestApps\Hello\Hello;
-use Ocean\TestApps\Hello\Orders\Infra\InMemoryOrderRepository;
 use Ocean\TestApps\Hello\Orders\PlaceOrder\PlaceOrderAction;
-use Ocean\TestApps\Hello\Orders\PlaceOrder\PlaceOrderHandler;
-use Ocean\TestApps\Hello\Orders\PlaceOrder\PlaceOrderResponder;
 use Ocean\TestApps\Hello\Orders\ShowOrder\ShowOrderAction;
-use Ocean\TestApps\Hello\Orders\ShowOrder\ShowOrderHandler;
-use Ocean\TestApps\Hello\Orders\ShowOrder\ShowOrderResponder;
 use Ocean\TestApps\Hello\Tags\ShowTagPage;
 use Ocean\Worker\Frame\RequestFrame;
 use Ocean\Worker\Frame\ResponseFrame;
@@ -38,6 +34,10 @@ final readonly class Routes implements RequestHandler
     /** The build id, the same as the manifest's. */
     public const string BUILD = 'hello-1';
 
+    public function __construct(
+        private Container $container,
+    ) {}
+
     public function handle(RequestFrame $frame): ResponseFrame
     {
         return $this->dispatch($frame)->toFrame();
@@ -45,17 +45,13 @@ final readonly class Routes implements RequestHandler
 
     private function dispatch(RequestFrame $frame): Response
     {
+        $c = $this->container;
+
         return match ($frame->route) {
-            0 => (new Hello())(...self::params($frame, Hello::class, [])),
-            1, 2 => (new ShowOrderAction(
-                new ShowOrderHandler(new InMemoryOrderRepository()),
-                new ShowOrderResponder(),
-            ))(...self::params($frame, ShowOrderAction::class, ['int'])),
-            3 => (new ShowTagPage())(...self::params($frame, ShowTagPage::class, ['string', 'int'])),
-            4 => (new PlaceOrderAction(
-                new PlaceOrderHandler(new InMemoryOrderRepository()),
-                new PlaceOrderResponder(),
-            ))(Request::fromFrame($frame), ...self::params($frame, PlaceOrderAction::class, [])),
+            0 => $c->hello(Request::fromFrame($frame))(...self::params($frame, Hello::class, [])),
+            1, 2 => ($c->showOrderAction)(...self::params($frame, ShowOrderAction::class, ['int'])),
+            3 => ($c->showTagPage)(...self::params($frame, ShowTagPage::class, ['string', 'int'])),
+            4 => ($c->placeOrderAction)(Request::fromFrame($frame), ...self::params($frame, PlaceOrderAction::class, [])),
             default => throw new \LogicException(\sprintf(
                 'route %d is not in build %s: the manifest and Routes.php are not from the same build',
                 $frame->route,

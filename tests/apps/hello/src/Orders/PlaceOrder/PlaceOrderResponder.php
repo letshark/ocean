@@ -23,8 +23,8 @@ final readonly class PlaceOrderResponder
             )->withHeader('location', "/orders/{$order->id}"),
             err: static fn (PlaceOrderError $error): Response => match ($error) {
                 PlaceOrderError::NotJson => Response::text('the body is not JSON', 400),
-                PlaceOrderError::MissingQuantity => Response::text('quantity must be a whole number', 422),
-                PlaceOrderError::QuantityOutOfRange => Response::text('quantity must be 1 to 100', 422),
+                PlaceOrderError::MissingQuantity => Response::text('quantity must be an integer', 422),
+                PlaceOrderError::QuantityOutOfRange => Response::text('quantity is out of range', 422),
             },
         );
     }

@@ -55,7 +55,7 @@ final class OrdersTest extends TestCase
     public function testPlacingAnOrderChainsInputHandlerAndResponder(): void
     {
         $action = new PlaceOrderAction(
-            new PlaceOrderHandler(new InMemoryOrderRepository()),
+            new PlaceOrderHandler(new InMemoryOrderRepository(), 100),
             new PlaceOrderResponder(),
         );
         $place = static fn (string $body): Response => $action(Request::fromFrame(new RequestFrame(1, 4, [], 'POST', '/orders', [], $body)));
@@ -64,6 +64,7 @@ final class OrdersTest extends TestCase
         self::assertSame([201, '{"id":100,"quantity":3}'], [$placed->status, $placed->body]);
         self::assertContains(['location', '/orders/100'], $placed->headers);
 
+        self::assertSame(201, $place('{"quantity":3,"deep":[[[[1]]]]}')->status, 'deep but valid JSON');
         self::assertSame(400, $place('not json')->status);
         self::assertSame(422, $place('{"quantity":"3"}')->status);
         self::assertSame(422, $place('[3]')->status);

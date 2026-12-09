@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Ocean\Tests\Routing;
 
+use Ocean\Artifact\Container;
 use Ocean\Artifact\Routes;
+use Ocean\Di\Environment;
 use Ocean\Routing\Route;
 use Ocean\TestApps\Hello\Hello;
 use Ocean\TestApps\Hello\Orders\PlaceOrder\PlaceOrderAction;
@@ -14,6 +16,7 @@ use Ocean\Worker\Frame\RequestFrame;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
 
+require_once \dirname(__DIR__, 2) . '/apps/hello/artifact/Container.php';
 require_once \dirname(__DIR__, 2) . '/apps/hello/artifact/Routes.php';
 
 /**
@@ -41,7 +44,7 @@ final class RouteTest extends TestCase
 
     public function testTheCompiledHandlerCallsTheActionOfTheRouteId(): void
     {
-        $routes = new Routes();
+        $routes = self::routes();
 
         self::assertSame('Hello from an Action', $routes->handle(self::request(0, []))->body);
         self::assertSame('{"id":42,"quantity":2}', $routes->handle(self::request(1, [42]))->body);
@@ -54,7 +57,7 @@ final class RouteTest extends TestCase
 
     public function testARouteOrParameterTheBuildDoesNotKnowIsALogicError(): void
     {
-        $routes = new Routes();
+        $routes = self::routes();
 
         // An unknown id; a type, a count or an order the Action does not
         // take, including an extra parameter for an Action that takes none,
@@ -95,6 +98,15 @@ final class RouteTest extends TestCase
             },
             (new \ReflectionClass($action))->getAttributes(Route::class),
         );
+    }
+
+    /** The hello app's handler, over its container booted from a test environment. */
+    private static function routes(): Routes
+    {
+        $container = Container::boot(Environment::of(['HELLO_GREETING' => 'Hello', 'HELLO_MAX_QUANTITY' => '100']));
+        self::assertInstanceOf(Container::class, $container);
+
+        return new Routes($container);
     }
 
     /** @param list<int|string> $params */

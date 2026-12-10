@@ -61,6 +61,31 @@ final class OrdersTest extends TestCase
 
         $json = (new ShowOrderResponder(self::request([['accept', 'application/json']])))->respond(42, $order);
         self::assertSame([['content-type', 'application/json']], $json->headers);
+
+        $form = static fn (?string $accept): string => (new ShowOrderResponder(self::request($accept === null ? [] : [['Accept', $accept]])))
+            ->respond(42, $order)
+            ->headers[0][1];
+        self::assertSame(
+            [
+                'application/json',
+                'application/json',
+                'application/json',
+                'text/plain; charset=utf-8',
+                'text/plain; charset=utf-8',
+                'text/plain; charset=utf-8',
+                'application/json',
+            ],
+            [
+                $form(null),
+                $form('text/plain;q=0, application/json'),
+                $form('*/*'),
+                $form('text/plain;q=0.5, application/json;q=0.4'),
+                $form('text/*'),
+                $form('TEXT/Plain'),
+                $form('text/plain;q=0.5, */*'),
+            ],
+            'the most specific range decides; a tie or no header is JSON',
+        );
     }
 
     public function testPlacingAnOrderChainsInputHandlerAndResponder(): void

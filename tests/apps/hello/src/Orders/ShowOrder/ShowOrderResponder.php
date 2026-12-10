@@ -13,9 +13,10 @@ use Ocean\TestApps\Hello\Orders\Domain\OrderError;
 
 /**
  * Turns the Handler's Result into a response, in the form the client asks
- * for: plain text when its Accept header names `text/plain`, JSON
- * otherwise. It holds the request, so it is request-scoped, and so is the
- * Action that uses it; the Handler it is paired with stays worker-scoped.
+ * for: plain text when its Accept header prefers `text/plain` to
+ * `application/json`, JSON otherwise. It holds the request, so it is
+ * request-scoped, and so is the Action that uses it; the Handler it is
+ * paired with stays worker-scoped.
  *
  * The match over OrderError names every case: a new case is a missing
  * arm, which the build will refuse (and PHP fails on with
@@ -44,8 +45,49 @@ final readonly class ShowOrderResponder
         );
     }
 
+    /**
+     * Whether the client gives `text/plain` a higher quality than JSON.
+     * Without an Accept header, or on a tie, it does not.
+     */
     private function wantsText(): bool
     {
-        return str_contains($this->request->header('accept') ?? '', 'text/plain');
+        $accept = $this->request->header('accept') ?? '';
+
+        return self::quality($accept, 'text', 'plain') > self::quality($accept, 'application', 'json');
+    }
+
+    /**
+     * The quality (`q`, 1 by default) that $accept gives $type/$subtype,
+     * from the most specific range naming it: `type/subtype`, then
+     * `type/*`, then the range for every type; 0 when none does (RFC 9110,
+     * section 12.5.1).
+     */
+    private static function quality(string $accept, string $type, string $subtype): float
+    {
+        $specificity = -1;
+        $quality = 0.0;
+        foreach (explode(',', $accept) as $range) {
+            $parameters = explode(';', $range);
+            $matches = match (strtolower(trim(array_shift($parameters)))) {
+                "{$type}/{$subtype}" => 2,
+                "{$type}/*" => 1,
+                '*/*' => 0,
+                default => -1,
+            };
+            if ($matches <= $specificity) {
+                continue;
+            }
+            $specificity = $matches;
+            $quality = 1.0;
+            foreach ($parameters as $parameter) {
+                $pair = explode('=', $parameter, 2);
+                if (strtolower(trim($pair[0])) === 'q') {
+                    $value = trim($pair[1] ?? '');
+                    $quality = is_numeric($value) ? (float) $value : 0.0;
+                }
+            }
+        }
+
+        return $quality;
     }
 }

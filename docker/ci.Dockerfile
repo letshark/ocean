@@ -86,9 +86,9 @@ RUN composer dump-autoload --dev --optimize --strict-psr
 # every workspace source first makes the workspace crates always rebuild;
 # third-party crates stay cached, fingerprinted by their versions.
 #
-# Then the licences of every crate the analyzer, and so `sea`, ships or
-# builds with: permissive only, MPL-2.0 too for build-time crates
-# (docker/licenses.php, the policy decided with spike S5).
+# Then the licences of every crate the shipped binaries (`sea` and the
+# runtime) and the analyzer they embed are built from: permissive only,
+# MPL-2.0 too for build-time crates (docker/licenses.php, ADR-0008).
 ARG PHP_IMAGE
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,id=ocean-ci-target-${PHP_IMAGE} \
@@ -97,5 +97,5 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && cargo clippy --locked --workspace --all-targets \
     && cargo test --locked --workspace --no-fail-fast \
     && cargo metadata --locked --format-version 1 >/tmp/metadata.json \
-    && php docker/licenses.php /tmp/metadata.json ocean-analyzer
+    && php docker/licenses.php /tmp/metadata.json ocean-analyzer ocean-cli ocean-runtime
 RUN phpunit

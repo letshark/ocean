@@ -131,7 +131,7 @@ pub struct PoolOptions {
     /// Resident memory a worker may reach. A worker above it after a request
     /// is stopped and replaced; the request it answered succeeds. Measured
     /// with RSS, not PHP's `memory_get_usage()`, which misses memory that
-    /// extensions allocate outside PHP's allocator (spike S1). Linux only:
+    /// extensions allocate outside PHP's allocator. Linux only:
     /// elsewhere the limit is not checked.
     pub max_rss: Option<u64>,
 }

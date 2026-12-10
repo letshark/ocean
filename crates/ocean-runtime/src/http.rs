@@ -346,7 +346,7 @@ fn worker_headers(headers: &HeaderMap, uri: &Uri) -> Vec<(Bytes, Bytes)> {
 }
 
 /// Builds the HTTP response from a worker's response. Hop-by-hop headers
-/// are dropped; a status outside 100-999 or an invalid header is refused.
+/// are dropped; a status outside 100-599 or an invalid header is refused.
 fn into_http(response: frame::Response) -> Result<Response<Full<Bytes>>, String> {
     // RFC 9110 defines 100 to 599; hyper would send any three digits.
     let status = StatusCode::from_u16(response.status)

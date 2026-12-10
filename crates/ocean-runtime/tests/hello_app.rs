@@ -12,7 +12,8 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Artifact, BIN, Runtime, find, get, logged, send_body};
+use common::{Artifact, BIN, Runtime, find, get, logged, read_reply, send_body};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 /// The table `sea build` would compile from the attributes, in the order of
@@ -113,6 +114,19 @@ async fn actions_answer_their_routes_with_typed_parameters() {
     }
     let order = get(&mut stream, "/orders/42").await;
     assert_eq!(order.header("content-type"), ["application/json"]);
+    // The request-scoped Responder reads this request's Accept header.
+    stream
+        .write_all(b"GET /orders/42 HTTP/1.1\r\nhost: test\r\naccept: text/plain\r\n\r\n")
+        .await
+        .expect("request written");
+    let text = read_reply(&mut stream, true).await;
+    assert_eq!(
+        (text.status, text.text().as_str()),
+        (200, "order 42: 2 items")
+    );
+    // And the next request, without it, gets JSON again.
+    let again = get(&mut stream, "/orders/42").await;
+    assert_eq!(again.header("content-type"), ["application/json"]);
     // A parameter that does not fit its type never reaches the Action: the
     // runtime's 404, not the Responder's.
     let not_int = get(&mut stream, "/orders/x").await;
@@ -152,28 +166,35 @@ async fn the_app_refuses_to_serve_another_build() {
     );
 }
 
-/// A variable an `#[Env]` parameter needs is missing or malformed: the
-/// container does not boot, the worker says why, and the runtime does not
-/// start serving.
+/// Variables `#[Env]` parameters need are missing or malformed: the
+/// container does not boot, the worker names every one of them, and the
+/// runtime does not start serving.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_without_its_environment_does_not_boot() {
+    const NO_GREETING: &str =
+        "ocean-worker: cannot boot: the environment variable HELLO_GREETING is not set";
+    const NO_MAX: &str =
+        "ocean-worker: cannot boot: the environment variable HELLO_MAX_QUANTITY is not set";
+    const BAD_MAX: &str = "ocean-worker: cannot boot: the environment variable \
+                           HELLO_MAX_QUANTITY is not an integer written plainly (digits, an \
+                           optional leading -, no leading zero, within 64 bits)";
     for (env, why) in [
+        (&[("HELLO_MAX_QUANTITY", "100")][..], &[NO_GREETING][..]),
         (
-            &[("HELLO_MAX_QUANTITY", "100")][..],
-            "ocean-worker: cannot boot: the environment variable HELLO_GREETING is not set",
+            &[("HELLO_GREETING", "Hello"), ("HELLO_MAX_QUANTITY", "08")],
+            &[BAD_MAX],
         ),
-        (
-            &[("HELLO_GREETING", "Hello"), ("HELLO_MAX_QUANTITY", "many")],
-            "ocean-worker: cannot boot: the environment variable HELLO_MAX_QUANTITY is not an \
-             integer",
-        ),
+        // Both at once: one start names both.
+        (&[], &[NO_GREETING, NO_MAX]),
     ] {
         let artifact = artifact("hello-1");
         let stderr = failed_start(command(&artifact, env)).await;
-        let said = find(&stderr, why);
-        assert_eq!(said.len(), 1, "{stderr}");
-        assert_eq!(said[0]["level"], "ERROR", "{stderr}");
-        assert_eq!(said[0]["target"], "php", "{stderr}");
+        for line in why {
+            let said = find(&stderr, line);
+            assert_eq!(said.len(), 1, "{line}\n{stderr}");
+            assert_eq!(said[0]["level"], "ERROR", "{stderr}");
+            assert_eq!(said[0]["target"], "php", "{stderr}");
+        }
         assert_eq!(find(&stderr, "worker did not boot").len(), 1, "{stderr}");
         assert!(!logged(&stderr, "listening"), "{stderr}");
     }

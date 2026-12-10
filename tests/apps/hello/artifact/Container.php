@@ -7,10 +7,13 @@ declare(strict_types=1);
 // resolved every constructor from its declared types:
 // - an interface becomes the class that #[Binds] it
 //   (OrderRepository -> InMemoryOrderRepository);
-// - an #[Env] parameter is read from the environment at boot;
+// - an #[Env] parameter is read from the environment at boot, and every
+//   variable that is missing or malformed is reported at once;
 // - a #[RequestScoped] class, and whatever depends on one or on the
 //   Request, is built per request by a method taking the Request; the rest
-//   is built once, here, when the worker boots, and shared.
+//   is built once, here, when the worker boots, and shared. A worker-scoped
+//   service that a request-scoped chain needs is kept as a private
+//   property, so it stays one per worker.
 // No reflection, no lookup by name, no service locator: plain `new`.
 
 namespace Ocean\Artifact;
@@ -33,34 +36,34 @@ final readonly class Container
 {
     private function __construct(
         // Worker scope: built at boot, shared by every request.
-        public ShowOrderAction $showOrderAction,
         public PlaceOrderAction $placeOrderAction,
         public ShowTagPage $showTagPage,
+        // Worker-scoped services that request-scoped chains need.
+        private ShowOrderHandler $showOrderHandler,
         // #[Env] values that request-scoped services need.
         private string $helloGreeting,
     ) {}
 
     /**
-     * Builds the worker-scoped services and reads the environment; the
-     * first variable that is missing or malformed is returned instead.
+     * Reads the environment and builds the worker-scoped services; when
+     * variables are missing or malformed, returns every one of them.
+     *
+     * @return self|non-empty-list<EnvFailure>
      */
-    public static function boot(Environment $env): self|EnvFailure
+    public static function boot(Environment $env): self|array
     {
         $helloGreeting = $env->string('HELLO_GREETING');
-        if ($helloGreeting instanceof EnvFailure) {
-            return $helloGreeting;
-        }
         $helloMaxQuantity = $env->int('HELLO_MAX_QUANTITY');
-        if ($helloMaxQuantity instanceof EnvFailure) {
-            return $helloMaxQuantity;
+        if (!\is_string($helloGreeting) || !\is_int($helloMaxQuantity)) {
+            return Environment::failures($helloGreeting, $helloMaxQuantity);
         }
 
         $orderRepository = new InMemoryOrderRepository();
 
         return new self(
-            new ShowOrderAction(new ShowOrderHandler($orderRepository), new ShowOrderResponder()),
             new PlaceOrderAction(new PlaceOrderHandler($orderRepository, $helloMaxQuantity), new PlaceOrderResponder()),
             new ShowTagPage(),
+            new ShowOrderHandler($orderRepository),
             $helloGreeting,
         );
     }
@@ -69,5 +72,14 @@ final readonly class Container
     public function hello(Request $request): Hello
     {
         return new Hello(new Greeter($request, $this->helloGreeting));
+    }
+
+    /**
+     * Request scope: the Responder holds the Request; the Handler is the
+     * worker's own, with the repository it shares with PlaceOrder.
+     */
+    public function showOrderAction(Request $request): ShowOrderAction
+    {
+        return new ShowOrderAction($this->showOrderHandler, new ShowOrderResponder($request));
     }
 }

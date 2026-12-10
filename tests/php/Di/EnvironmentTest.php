@@ -52,7 +52,21 @@ final class EnvironmentTest extends TestCase
     public function testFailuresNameTheVariable(): void
     {
         self::assertSame('the environment variable DSN is not set', (new EnvFailure('DSN', EnvError::NotSet))->message());
-        self::assertSame('the environment variable POOL is not an integer', (new EnvFailure('POOL', EnvError::NotAnInt))->message());
+        self::assertSame(
+            'the environment variable POOL is not an integer written plainly (digits, an optional leading -, no leading zero, within 64 bits)',
+            (new EnvFailure('POOL', EnvError::NotAnInt))->message(),
+        );
+    }
+
+    public function testCollectsEveryFailure(): void
+    {
+        $env = Environment::of(['A' => 'x', 'N' => 'many']);
+
+        self::assertSame([], Environment::failures($env->string('A'), 5));
+        self::assertEquals(
+            [new EnvFailure('N', EnvError::NotAnInt), new EnvFailure('M', EnvError::NotSet)],
+            Environment::failures($env->string('A'), $env->int('N'), $env->string('M')),
+        );
     }
 
     public function testReadsTheProcessEnvironment(): void

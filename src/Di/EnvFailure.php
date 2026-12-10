@@ -20,7 +20,8 @@ final readonly class EnvFailure
     {
         return match ($this->error) {
             EnvError::NotSet => "the environment variable {$this->variable} is not set",
-            EnvError::NotAnInt => "the environment variable {$this->variable} is not an integer",
+            EnvError::NotAnInt => "the environment variable {$this->variable} is not an integer written plainly"
+                . ' (digits, an optional leading -, no leading zero, within 64 bits)',
         };
     }
 }

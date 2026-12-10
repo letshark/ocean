@@ -37,6 +37,20 @@ final readonly class Environment
         return $this->values[$name] ?? new EnvFailure($name, EnvError::NotSet);
     }
 
+    /**
+     * The failures among values read from this environment, so a compiled
+     * container can report every bad variable at once, not only the first.
+     *
+     * @return list<EnvFailure>
+     */
+    public static function failures(string|int|EnvFailure ...$values): array
+    {
+        return array_values(array_filter(
+            $values,
+            static fn (string|int|EnvFailure $value): bool => $value instanceof EnvFailure,
+        ));
+    }
+
     /** The variable as an integer: optional `-`, digits, no leading zero, fits 64 bits. */
     public function int(string $name): int|EnvFailure
     {

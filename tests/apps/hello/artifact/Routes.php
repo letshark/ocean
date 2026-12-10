@@ -49,7 +49,7 @@ final readonly class Routes implements RequestHandler
 
         return match ($frame->route) {
             0 => $c->hello(Request::fromFrame($frame))(...self::params($frame, Hello::class, [])),
-            1, 2 => ($c->showOrderAction)(...self::params($frame, ShowOrderAction::class, ['int'])),
+            1, 2 => $c->showOrderAction(Request::fromFrame($frame))(...self::params($frame, ShowOrderAction::class, ['int'])),
             3 => ($c->showTagPage)(...self::params($frame, ShowTagPage::class, ['string', 'int'])),
             4 => ($c->placeOrderAction)(Request::fromFrame($frame), ...self::params($frame, PlaceOrderAction::class, [])),
             default => throw new \LogicException(\sprintf(

@@ -42,7 +42,7 @@ final class OrdersTest extends TestCase
 
     public function testTheResponderAnswersEveryErrorCase(): void
     {
-        $responder = new ShowOrderResponder();
+        $responder = new ShowOrderResponder(self::request([]));
         $statuses = [];
         foreach (OrderError::cases() as $error) {
             $statuses[$error->name] = $responder->respond(9, Result::err($error))->status;
@@ -50,6 +50,17 @@ final class OrdersTest extends TestCase
 
         self::assertSame(['NotFound' => 404, 'Cancelled' => 410], $statuses);
         self::assertSame('{"id":42,"quantity":2}', $responder->respond(42, Result::ok(new Order(42, 2, false)))->body);
+    }
+
+    public function testTheResponderAnswersInTheFormTheClientAsksFor(): void
+    {
+        $order = Result::ok(new Order(42, 2, false));
+
+        $text = (new ShowOrderResponder(self::request([['Accept', 'text/plain']])))->respond(42, $order);
+        self::assertSame(['order 42: 2 items', [['content-type', 'text/plain; charset=utf-8']]], [$text->body, $text->headers]);
+
+        $json = (new ShowOrderResponder(self::request([['accept', 'application/json']])))->respond(42, $order);
+        self::assertSame([['content-type', 'application/json']], $json->headers);
     }
 
     public function testPlacingAnOrderChainsInputHandlerAndResponder(): void
@@ -86,9 +97,15 @@ final class OrdersTest extends TestCase
 
     public function testTheActionOnlyJoinsHandlerAndResponder(): void
     {
-        $action = new ShowOrderAction(new ShowOrderHandler(new InMemoryOrderRepository()), new ShowOrderResponder());
+        $action = new ShowOrderAction(new ShowOrderHandler(new InMemoryOrderRepository()), new ShowOrderResponder(self::request([])));
 
         self::assertSame(200, $action(42)->status);
         self::assertSame('order 1 not found', $action(1)->body);
+    }
+
+    /** @param list<array{string, string}> $headers */
+    private static function request(array $headers): Request
+    {
+        return Request::fromFrame(new RequestFrame(1, 1, [42], 'GET', '/orders/42', $headers, ''));
     }
 }

@@ -10,18 +10,23 @@ publish.workspace = true
 
 # Mago (ADR-0008), pinned exactly: Ocean depends on its library API, which
 # changes between minor releases. All its crates are released together and
-# bumped together, only after the fixture corpus passes (tests/php85.rs).
-# 1.59.0 is the last release before a PHP 8.5 regression (spike S5); 1.60
+# bumped together, only after the fixture corpus passes (tests/corpus.rs).
+# 1.59.0 is the last release before a PHP 8.5 regression (ADR-0008); 1.60
 # also needs Rust 1.100.
 [dependencies]
 mago-analyzer = "=1.59.0"
+# Types, spans and syntax for Ocean's rules, which are analyzer plugins.
+mago-codex = "=1.59.0"
 mago-database = "=1.59.0"
 mago-linter = "=1.59.0"
 mago-orchestrator = "=1.59.0"
 mago-php-version = "=1.59.0"
 mago-prelude = { version = "=1.59.0", features = ["serde"] }
 mago-reporting = "=1.59.0"
-# Mago analyzes on rayon's global pool; Ocean sizes it and its stacks.
+mago-span = "=1.59.0"
+mago-syntax = "=1.59.0"
+# Mago parallelizes with rayon; the analyzer runs it on a pool of its own,
+# sized with its stacks.
 rayon = "=1.12.0"
 
 [build-dependencies]

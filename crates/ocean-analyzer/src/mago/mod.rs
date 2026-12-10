@@ -1,11 +1,13 @@
 //! The adapter: the only module that names Mago (ADR-0008). It configures
 //! Mago for PHP 8.5, loads a project through Mago's orchestrator, runs the
-//! analyzer or the linter, and turns Mago's issues into [`Diagnostic`]s.
+//! analyzer (with Ocean's rules, [`rules`]) or the linter on a thread pool
+//! of its own, and turns Mago's issues into [`Diagnostic`]s.
 //!
-//! Ported from spike S5's `s5-check`, which showed this setup reporting
-//! exactly what the `mago` CLI reports, issue for issue, on the fixture
-//! corpus and on 7,685 files of Laravel and Symfony.
+//! This is the setup ADR-0008 records as reporting exactly what the `mago`
+//! CLI reports, issue for issue, on the fixture corpus and on 7,685 files
+//! of Laravel and Symfony.
 
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -20,21 +22,59 @@ use mago_reporting::{AnnotationKind, Issue, Level};
 
 use crate::{CheckError, Diagnostic, Project, Severity, Tool};
 
+mod rules;
+
 /// The prelude `build.rs` built.
 static PRELUDE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/prelude.bin"));
 
-/// Checks `project`, whose paths are relative to `workspace`, with `tool`.
-/// The diagnostics come sorted by file, line and code.
-///
-/// # Errors
-///
-/// [`CheckError`] when the check cannot run; issues in the code are
-/// diagnostics, not errors.
-pub fn check(
-    workspace: &Path,
-    project: &Project,
-    tool: Tool,
-) -> Result<Vec<Diagnostic>, CheckError> {
+/// Stack size of the analysis threads, the `mago` CLI's: the analysis
+/// recurses deeply.
+const THREAD_STACK: usize = 12 * 1024 * 1024;
+
+/// Checks PHP projects. Mago parallelizes with rayon; each analyzer owns
+/// the pool its checks run on, so nothing global is configured and two
+/// analyzers do not share threads.
+#[derive(Debug)]
+pub struct Analyzer {
+    pool: rayon::ThreadPool,
+}
+
+impl Analyzer {
+    /// An analyzer with `threads` threads, one per CPU when `None`.
+    ///
+    /// # Errors
+    ///
+    /// [`CheckError::Threads`] when the threads cannot be started.
+    pub fn new(threads: Option<NonZeroUsize>) -> Result<Self, CheckError> {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads.map_or(0, NonZeroUsize::get))
+            .stack_size(THREAD_STACK)
+            .thread_name(|index| format!("ocean-analyzer-{index}"))
+            .build()
+            .map_err(|error| CheckError::Threads(error.to_string()))?;
+        Ok(Self { pool })
+    }
+
+    /// Checks `project`, whose paths are relative to `workspace`, with
+    /// `tool`. [`Tool::Analyze`] also runs Ocean's rules ([`crate::Lint`]).
+    /// The diagnostics come sorted by file, line and code.
+    ///
+    /// # Errors
+    ///
+    /// [`CheckError`] when the check cannot run; issues in the code are
+    /// diagnostics, not errors.
+    pub fn check(
+        &self,
+        workspace: &Path,
+        project: &Project,
+        tool: Tool,
+    ) -> Result<Vec<Diagnostic>, CheckError> {
+        self.pool.install(|| check(workspace, project, tool))
+    }
+}
+
+/// [`Analyzer::check`], on the current rayon pool.
+fn check(workspace: &Path, project: &Project, tool: Tool) -> Result<Vec<Diagnostic>, CheckError> {
     let orchestrator = Orchestrator::new(configuration(project));
     let (database, issues) = match tool {
         Tool::Analyze => {
@@ -57,12 +97,14 @@ pub fn check(
             database.merge_base(prelude);
             let config = &orchestrator.config;
             // Mago's default plugins, as its orchestrator would create
-            // them. Ocean's rules register here too, in a later step.
-            let registry = create_registry_with_plugins(
+            // them, and Ocean's rules, which report into `findings`.
+            let mut registry = create_registry_with_plugins(
                 &config.analyzer_plugins,
                 config.disable_default_analyzer_plugins,
             );
-            let issues = AnalysisService::new(
+            let findings = rules::Findings::default();
+            rules::register(&mut registry, &findings);
+            let mut issues: Vec<Issue> = AnalysisService::new(
                 database.read_only(),
                 metadata,
                 symbol_references,
@@ -72,17 +114,24 @@ pub fn check(
                 Arc::new(registry),
             )
             .run_issues()
-            .map_err(|error| CheckError::Run(error.to_string()))?;
+            .map_err(|error| CheckError::Run(error.to_string()))?
+            .into_iter()
+            .collect();
+            let ocean = findings.take();
+            issues.retain(|issue| !rules::repeats(issue, &ocean));
+            issues.extend(ocean);
             (database, issues)
         }
         Tool::Lint => {
             let database = orchestrator
                 .load_database(workspace, false, None, None)
                 .map_err(|error| CheckError::Load(error.to_string()))?;
-            let issues = orchestrator
+            let issues: Vec<Issue> = orchestrator
                 .get_lint_service(database.read_only())
                 .lint(LintMode::Full, None)
-                .map_err(|error| CheckError::Run(error.to_string()))?;
+                .map_err(|error| CheckError::Run(error.to_string()))?
+                .into_iter()
+                .collect();
             (database, issues)
         }
     };
@@ -97,10 +146,11 @@ pub fn check(
     Ok(diagnostics)
 }
 
-/// Mago's settings for PHP 8.5: the analyzer with its defaults; the linter
-/// without the rules about file layout (file name, one class per file) and
-/// named literal arguments, and with camelCase function names. Lint levels
-/// from `ocean.toml` replace this choice with `sea check`.
+/// Mago's settings for PHP 8.5, as ADR-0008 settled them: the analyzer
+/// with its defaults; the linter without the rules about file layout (file
+/// name, one class per file) and named literal arguments, and with
+/// camelCase function names. Lint levels from `ocean.toml` replace this
+/// choice with `sea check`.
 #[expect(
     clippy::default_trait_access,
     reason = "glob, parser, guard and formatter settings stay at their defaults; naming their types would add four direct dependencies"

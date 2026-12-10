@@ -21,5 +21,5 @@ function label(int $code): string
 
 function today(): string
 {
-    return `date`; // expect: deprecated-shell-execute-string, no-shell-execute-string
+    return `date`; // expect: deprecated-shell-execute-string, no-shell-execute-string, blocking-call
 }

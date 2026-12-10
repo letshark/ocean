@@ -1,18 +1,51 @@
 //! Static analysis for `sea check` and `sea build` (ADR-0008): Mago 1.59.0,
 //! embedded through its crates, checks a PHP codebase against PHP 8.5.
 //!
-//! Everything that names a Mago type lives in one module, [`mago`], so a
-//! Mago upgrade touches that module and nothing else. The rest of Ocean
-//! sees [`Project`], [`Tool`] and [`Diagnostic`]. Ocean's own rules
-//! (`unused-result`, `blocking-call`) join as Mago plugins in a later
-//! step, and lint levels from `ocean.toml` with `sea check`.
+//! Everything that depends on Mago lives in one module, [`mago`]: its
+//! types, its thread pool and its plugin API. A Mago upgrade touches that
+//! module and `build.rs`, which builds Mago's prelude, and nothing else.
+//! The rest of Ocean sees [`Analyzer`], [`Project`], [`Tool`],
+//! [`Diagnostic`] and [`Lint`], Ocean's own rules, which run inside Mago's
+//! analysis as plugins. What `blocking-call` matches is data, in
+//! [`blocking`]. Lint levels from `ocean.toml` come with `sea check`.
 
 use std::fmt;
-use std::num::NonZeroUsize;
 
+pub mod blocking;
 mod mago;
 
-pub use mago::check;
+pub use mago::Analyzer;
+
+/// Ocean's own lints (ADR-0008). Their codes are Ocean's, not Mago's, so
+/// they stay the same across Mago releases: `#[Allow]` in PHP
+/// (`src/Lint/Allow.php`) and `[build.lints]` in `ocean.toml` name them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Lint {
+    /// A value of type `Ocean\Result` is discarded, so its error is
+    /// ignored.
+    UnusedResult,
+    /// A call blocks the worker's thread (sleep, network, database,
+    /// processes, mail).
+    BlockingCall,
+    /// A `static` variable in a function keeps its value from one request
+    /// to the next.
+    StaticVariable,
+}
+
+impl Lint {
+    /// Every lint, in the order `#[Allow]` lists them.
+    pub const ALL: [Self; 3] = [Self::UnusedResult, Self::BlockingCall, Self::StaticVariable];
+
+    /// The code diagnostics carry and `#[Allow]` names.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::UnusedResult => "unused-result",
+            Self::BlockingCall => "blocking-call",
+            Self::StaticVariable => "static-variable",
+        }
+    }
+}
 
 /// What to check, as paths relative to the workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,11 +80,11 @@ pub enum Severity {
 pub struct Diagnostic {
     pub tool: Tool,
     pub severity: Severity,
-    /// Mago's issue code, such as `match-not-exhaustive`.
+    /// The issue's code, such as `match-not-exhaustive`.
     pub code: Option<String>,
     pub message: String,
     /// The file, relative to the workspace, with `/` between names on
-    /// every platform.
+    /// every platform; empty when the issue has no location.
     pub file: String,
     /// 1-based; 0 when the issue has no location.
     pub line: u32,
@@ -60,6 +93,8 @@ pub struct Diagnostic {
 /// Why a check could not run at all (as opposed to finding issues).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckError {
+    /// The analysis threads cannot be started.
+    Threads(String),
     /// The embedded prelude does not decode: a build problem.
     Prelude(String),
     /// The project's files cannot be read.
@@ -71,6 +106,7 @@ pub enum CheckError {
 impl fmt::Display for CheckError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Threads(reason) => write!(f, "cannot start the analysis threads: {reason}"),
             Self::Prelude(reason) => write!(f, "cannot decode the embedded prelude: {reason}"),
             Self::Load(reason) => write!(f, "cannot load the project: {reason}"),
             Self::Run(reason) => write!(f, "the check failed: {reason}"),
@@ -80,21 +116,27 @@ impl fmt::Display for CheckError {
 
 impl std::error::Error for CheckError {}
 
-/// Stack size of the analysis threads, the `mago` CLI's: the analysis
-/// recurses deeply.
-const THREAD_STACK: usize = 12 * 1024 * 1024;
+#[cfg(test)]
+mod tests {
+    use super::Lint;
 
-/// Sizes the global thread pool Mago analyzes on: `threads` threads (one
-/// per CPU when `None`), each with a 12 MiB stack. Call it once, before the
-/// first check; the pool cannot change afterwards.
-///
-/// # Errors
-///
-/// When the pool was already built, by an earlier call or by a first check.
-pub fn configure_threads(threads: Option<NonZeroUsize>) -> Result<(), String> {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(threads.map_or(0, NonZeroUsize::get))
-        .stack_size(THREAD_STACK)
-        .build_global()
-        .map_err(|error| error.to_string())
+    /// `#[Allow]`'s constructor lists the lint names as a literal union, so
+    /// Mago itself rejects an unknown one; it must list exactly these.
+    #[test]
+    fn allow_names_every_lint() {
+        let allow = include_str!("../../../src/Lint/Allow.php");
+        let union = allow
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("* @param ")?
+                    .strip_suffix(" $lint")
+            })
+            .expect("Allow.php documents `@param ... $lint`");
+        let names: Vec<&str> = union
+            .split('|')
+            .map(|name| name.trim_matches('\''))
+            .collect();
+        assert_eq!(names, Lint::ALL.map(Lint::code));
+    }
 }

@@ -1,0 +1,169 @@
+//! The adapter: the only module that names Mago (ADR-0008). It configures
+//! Mago for PHP 8.5, loads a project through Mago's orchestrator, runs the
+//! analyzer or the linter, and turns Mago's issues into [`Diagnostic`]s.
+//!
+//! Ported from spike S5's `s5-check`, which showed this setup reporting
+//! exactly what the `mago` CLI reports, issue for issue, on the fixture
+//! corpus and on 7,685 files of Laravel and Symfony.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use mago_analyzer::plugin::create_registry_with_plugins;
+use mago_database::DatabaseReader;
+use mago_orchestrator::service::analysis::AnalysisService;
+use mago_orchestrator::service::lint::LintMode;
+use mago_orchestrator::{Orchestrator, OrchestratorConfiguration};
+use mago_php_version::PHPVersion;
+use mago_prelude::Prelude;
+use mago_reporting::{AnnotationKind, Issue, Level};
+
+use crate::{CheckError, Diagnostic, Project, Severity, Tool};
+
+/// The prelude `build.rs` built.
+static PRELUDE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/prelude.bin"));
+
+/// Checks `project`, whose paths are relative to `workspace`, with `tool`.
+/// The diagnostics come sorted by file, line and code.
+///
+/// # Errors
+///
+/// [`CheckError`] when the check cannot run; issues in the code are
+/// diagnostics, not errors.
+pub fn check(
+    workspace: &Path,
+    project: &Project,
+    tool: Tool,
+) -> Result<Vec<Diagnostic>, CheckError> {
+    let orchestrator = Orchestrator::new(configuration(project));
+    let (database, issues) = match tool {
+        Tool::Analyze => {
+            // Decoding the prelude and reading the project's files are
+            // independent; overlapping them hides most of the decoding
+            // time, as the `mago` CLI does.
+            let (prelude, database) = std::thread::scope(|scope| {
+                let prelude = scope.spawn(|| Prelude::decode(PRELUDE));
+                let database = orchestrator.load_database(workspace, true, None, None);
+                (prelude.join(), database)
+            });
+            let Prelude {
+                database: prelude,
+                metadata,
+                symbol_references,
+            } = prelude
+                .map_err(|_| CheckError::Prelude("decoding panicked".to_owned()))?
+                .map_err(|error| CheckError::Prelude(error.to_string()))?;
+            let mut database = database.map_err(|error| CheckError::Load(error.to_string()))?;
+            database.merge_base(prelude);
+            let config = &orchestrator.config;
+            // Mago's default plugins, as its orchestrator would create
+            // them. Ocean's rules register here too, in a later step.
+            let registry = create_registry_with_plugins(
+                &config.analyzer_plugins,
+                config.disable_default_analyzer_plugins,
+            );
+            let issues = AnalysisService::new(
+                database.read_only(),
+                metadata,
+                symbol_references,
+                config.analyzer_settings.clone(),
+                config.parser_settings,
+                config.use_progress_bars,
+                Arc::new(registry),
+            )
+            .run_issues()
+            .map_err(|error| CheckError::Run(error.to_string()))?;
+            (database, issues)
+        }
+        Tool::Lint => {
+            let database = orchestrator
+                .load_database(workspace, false, None, None)
+                .map_err(|error| CheckError::Load(error.to_string()))?;
+            let issues = orchestrator
+                .get_lint_service(database.read_only())
+                .lint(LintMode::Full, None)
+                .map_err(|error| CheckError::Run(error.to_string()))?;
+            (database, issues)
+        }
+    };
+    let files = database.read_only();
+    let mut diagnostics: Vec<Diagnostic> = issues
+        .into_iter()
+        .map(|issue| diagnostic(&files, tool, issue))
+        .collect();
+    diagnostics.sort_by(|a, b| {
+        (&a.file, a.line, &a.code, &a.message).cmp(&(&b.file, b.line, &b.code, &b.message))
+    });
+    Ok(diagnostics)
+}
+
+/// Mago's settings for PHP 8.5: the analyzer with its defaults; the linter
+/// without the rules about file layout (file name, one class per file) and
+/// named literal arguments, and with camelCase function names. Lint levels
+/// from `ocean.toml` replace this choice with `sea check`.
+#[expect(
+    clippy::default_trait_access,
+    reason = "glob, parser, guard and formatter settings stay at their defaults; naming their types would add four direct dependencies"
+)]
+fn configuration(project: &Project) -> OrchestratorConfiguration<'static> {
+    let php_version = PHPVersion::PHP85;
+    let mut linter_settings = mago_linter::settings::Settings {
+        php_version,
+        ..Default::default()
+    };
+    let rules = &mut linter_settings.rules;
+    rules.file_name.enabled = false;
+    rules.single_class_per_file.enabled = false;
+    rules.literal_named_argument.enabled = false;
+    rules.function_name.config.camel = true;
+
+    OrchestratorConfiguration {
+        php_version,
+        paths: project.paths.clone(),
+        includes: project.includes.clone(),
+        patches: Vec::new(),
+        excludes: Vec::new(),
+        extensions: vec!["php"],
+        glob: Default::default(),
+        parser_settings: Default::default(),
+        analyzer_settings: mago_analyzer::settings::Settings::new(php_version),
+        linter_settings,
+        guard_settings: Default::default(),
+        formatter_settings: Default::default(),
+        disable_default_analyzer_plugins: false,
+        analyzer_plugins: Vec::new(),
+        use_progress_bars: false,
+        use_colors: false,
+    }
+}
+
+/// `issue` located by its primary annotation (or its first, when none is
+/// primary), with the file's name and 1-based line.
+fn diagnostic(files: &impl DatabaseReader, tool: Tool, issue: Issue) -> Diagnostic {
+    let span = issue
+        .annotations
+        .iter()
+        .find(|annotation| annotation.kind == AnnotationKind::Primary)
+        .or_else(|| issue.annotations.first())
+        .map(|annotation| annotation.span);
+    let (file, line) = span
+        .and_then(|span| {
+            let file = files.get(&span.file_id).ok()?;
+            let name = String::from_utf8_lossy(&file.name).replace('\\', "/");
+            Some((name, file.line_number(span.start.offset) + 1))
+        })
+        .unwrap_or_default();
+    Diagnostic {
+        tool,
+        severity: match issue.level {
+            Level::Note => Severity::Note,
+            Level::Help => Severity::Help,
+            Level::Warning => Severity::Warning,
+            Level::Error => Severity::Error,
+        },
+        code: issue.code,
+        message: issue.message.into_owned(),
+        file,
+        line,
+    }
+}

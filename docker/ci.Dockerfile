@@ -85,11 +85,17 @@ RUN composer dump-autoload --dev --optimize --strict-psr
 # such an artifact would reuse code that is not in this tree. Touching
 # every workspace source first makes the workspace crates always rebuild;
 # third-party crates stay cached, fingerprinted by their versions.
+#
+# Then the licences of every crate the analyzer, and so `sea`, ships or
+# builds with: permissive only, MPL-2.0 too for build-time crates
+# (docker/licenses.php, the policy decided with spike S5).
 ARG PHP_IMAGE
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,id=ocean-ci-target-${PHP_IMAGE} \
     find crates Cargo.toml Cargo.lock -type f -exec touch {} + \
     && cargo fmt --all --check \
     && cargo clippy --locked --workspace --all-targets \
-    && cargo test --locked --workspace --no-fail-fast
+    && cargo test --locked --workspace --no-fail-fast \
+    && cargo metadata --locked --format-version 1 >/tmp/metadata.json \
+    && php docker/licenses.php /tmp/metadata.json ocean-analyzer
 RUN phpunit

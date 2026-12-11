@@ -299,22 +299,58 @@ fn vendor_is_read_for_declarations_even_inside_a_checked_path() {
 
 #[test]
 fn a_check_that_reads_no_php_file_is_refused() {
-    let nothing = |name: &str, files: &[(&str, &str)], args: &[&str]| {
+    let refused = |name: &str, files: &[(&str, &str)], args: &[&str], message: &str| {
         assert_eq!(
             sea(&application(name, files), args),
-            (
-                Some(2),
-                String::new(),
-                "sea check: nothing to check: the checked paths hold no PHP file\n".to_owned()
-            ),
+            (Some(2), String::new(), format!("sea check: {message}\n")),
             "{args:?}"
         );
     };
-    nothing("empty", &[("src/notes.txt", "not PHP")], &[]);
-    nothing(
+    let nothing = |path: &str| format!("nothing to check in {path}: it holds no PHP file");
+    refused(
+        "empty",
+        &[("src/notes.txt", "not PHP")],
+        &[],
+        &nothing("src"),
+    );
+    refused(
         "only-vendor",
         &[("vendor/acme/lib.php", PACKAGE), ("README.md", "text\n")],
         &["."],
+        &nothing("."),
+    );
+    // Each path on its own: an empty one beside a real one.
+    refused(
+        "beside",
+        &[("src/Math.php", CLEAN), ("empty/notes.txt", "not PHP")],
+        &["src", "empty"],
+        &nothing("empty"),
+    );
+    // Mago would read a file named to it as PHP of inline HTML.
+    refused(
+        "named",
+        &[("src/Math.php", CLEAN), ("composer.json", "{}\n")],
+        &["src", "composer.json"],
+        "composer.json is not a PHP file",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_into_vendor_stays_out_of_the_checked_paths() {
+    // `deps -> vendor/acme`, as `.` is split around vendor/: its files
+    // would be both checked and included, and the tools disagree.
+    let root = application(
+        "deps",
+        &[
+            ("src/Run.php", USES_PACKAGE),
+            ("vendor/acme/lib.php", PACKAGE),
+        ],
+    );
+    std::os::unix::fs::symlink(root.join("vendor/acme"), root.join("deps")).expect("a symlink");
+    assert_eq!(
+        sea(&root, &["."]),
+        (Some(0), "0 errors, 0 warnings\n".to_owned(), String::new())
     );
 }
 

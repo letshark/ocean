@@ -14,10 +14,11 @@
 //! is, 2 when the check cannot run (arguments, `ocean.toml`, a missing
 //! path, the analysis itself).
 
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
-use ocean_analyzer::{Analyzer, CheckError, Diagnostic, Project, Tool};
+use ocean_analyzer::{Analyzer, Diagnostic, Project, Tool};
 
 use crate::config::Config;
 use crate::report::{self, Format, Reported};
@@ -127,7 +128,8 @@ pub fn run(options: &Options, root: &Path) -> Result<Vec<Reported>, Failure> {
 /// spelled, since Mago would let one win by how specific the spelling
 /// looks. `vendor` is read for declarations unless a checked path is
 /// inside it; a checked path that holds it, such as `.`, is checked
-/// around it.
+/// around it. Each checked path must hold a PHP file, and a file named
+/// directly must be one: Mago would read any file named to it.
 fn project(root: &Path, paths: &[String], includes: &[String]) -> Result<Project, Failure> {
     /// Each of `paths` as written, and as it is on disk.
     fn resolve_all<'a>(
@@ -147,31 +149,42 @@ fn project(root: &Path, paths: &[String], includes: &[String]) -> Result<Project
             )));
         }
     }
-    let mut checked: Vec<PathBuf> = paths.into_iter().map(|(_, path)| path).collect();
     let mut declarations: Vec<PathBuf> = includes.into_iter().map(|(_, path)| path).collect();
 
+    // Where `vendor` is, and what it is when it is a symlink: left out of
+    // the checked paths, unless one is inside it.
+    let mut holes = Vec::new();
     let vendor = resolve(root, ".")?.join("vendor");
     if vendor.is_dir() {
-        // Where `vendor` is, and what it is when it is a symlink.
-        let holes = [vendor.clone(), resolve(&vendor, "vendor")?];
-        if !checked
+        let resolved = resolve(&vendor, "vendor")?;
+        if !paths
             .iter()
-            .any(|path| holes.iter().any(|hole| path.starts_with(hole)))
+            .any(|(_, path)| path.starts_with(&vendor) || path.starts_with(&resolved))
         {
-            let mut around = Vec::new();
-            for path in checked {
-                if holes.iter().any(|hole| hole.starts_with(&path)) {
-                    around.extend(without(&path, &holes)?);
-                } else {
-                    around.push(path);
-                }
-            }
-            checked = around;
+            holes = vec![vendor.clone(), resolved];
             declarations.push(vendor);
         }
     }
-    if checked.is_empty() {
-        return Err(Failure(CheckError::Nothing.to_string()));
+    let mut checked = Vec::new();
+    for (name, path) in paths {
+        if path.is_file() && path.extension().is_none_or(|extension| extension != "php") {
+            return Err(Failure(format!("{name} is not a PHP file")));
+        }
+        let pieces = if holes.iter().any(|hole| hole.starts_with(&path)) {
+            without(&path, &holes)?
+        } else {
+            vec![path]
+        };
+        let mut seen = HashSet::new();
+        if !pieces
+            .iter()
+            .any(|piece| holds_php(piece, &holes, &mut seen))
+        {
+            return Err(Failure(format!(
+                "nothing to check in {name}: it holds no PHP file"
+            )));
+        }
+        checked.extend(pieces);
     }
     let text = |paths: Vec<PathBuf>| {
         paths
@@ -224,7 +237,12 @@ fn without(dir: &Path, holes: &[PathBuf]) -> Result<Vec<PathBuf>, Failure> {
         let Ok(resolved) = std::fs::canonicalize(&entry) else {
             continue;
         };
-        if holes.contains(&entry) || holes.contains(&resolved) {
+        // A hole, or a symlink into one, which would be both checked and
+        // included.
+        if holes
+            .iter()
+            .any(|hole| entry.starts_with(hole) || resolved.starts_with(hole))
+        {
             continue;
         }
         if holes.iter().any(|hole| hole.starts_with(&resolved)) {
@@ -240,6 +258,30 @@ fn without(dir: &Path, holes: &[PathBuf]) -> Result<Vec<PathBuf>, Failure> {
         }
     }
     Ok(kept)
+}
+
+/// Whether Mago would read a PHP file at `path`: a `.php` file, or one in
+/// a directory under it, symlinks followed as Mago follows them, `holes`
+/// left out. `seen` holds the directories already walked.
+fn holds_php(path: &Path, holes: &[PathBuf], seen: &mut HashSet<PathBuf>) -> bool {
+    let Ok(resolved) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    if holes.iter().any(|hole| resolved.starts_with(hole)) {
+        return false;
+    }
+    if !resolved.is_dir() {
+        return path.extension().is_some_and(|extension| extension == "php");
+    }
+    if !seen.insert(resolved.clone()) {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(&resolved) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|entry| holds_php(&entry.path(), holes, seen))
 }
 
 /// `sea check ARGS`: prints the report and returns the exit code.

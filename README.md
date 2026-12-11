@@ -66,7 +66,9 @@ stays declarations only inside a checked path, so `sea check .` checks
 the application around it. Otherwise a path is either checked or
 included: an `--include` that is, holds or is inside a checked path is
 refused, compared as the paths are on disk (absolute, `..`, symlinks).
-A check whose paths hold no PHP file is refused too.
+A checked path that holds no PHP file, or a named file that is not
+`.php`, is refused too. Mago follows symlinks in a checked directory,
+so one that points into `vendor/` from `src/` is checked as `src/`.
 
 ```sh
 sea check [--format text|json|github] [--profile dev] [--threads N] [--include PATH]... [PATH]...

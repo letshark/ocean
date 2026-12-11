@@ -23,10 +23,20 @@ final readonly class PlaceOrderInput
     public static function fromJson(string $body): Result
     {
         try {
-            $data = json_decode($body, true, 512, \JSON_THROW_ON_ERROR);
+            return self::fromData(json_decode($body, true, 512, \JSON_THROW_ON_ERROR));
         } catch (\JsonException) {
             return Result::err(PlaceOrderError::NotJson);
         }
+    }
+
+    /**
+     * The decoded body, whatever JSON held, checked before it is used: it
+     * is never stored untyped.
+     *
+     * @return Result<self, PlaceOrderError>
+     */
+    private static function fromData(mixed $data): Result
+    {
         if (!\is_array($data) || !\is_int($data['quantity'] ?? null)) {
             return Result::err(PlaceOrderError::MissingQuantity);
         }

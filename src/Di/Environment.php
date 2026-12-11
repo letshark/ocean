@@ -40,15 +40,25 @@ final readonly class Environment
     /**
      * The failures among values read from this environment, so a compiled
      * container can report every bad variable at once, not only the first.
+     * It is called once a value is known to be one, so the list is never
+     * empty, and the container's boot can promise as much.
      *
-     * @return list<EnvFailure>
+     * @return non-empty-list<EnvFailure>
+     *
+     * @throws \LogicException when no value is a failure: a bug in the
+     *                         caller, not a configuration error
      */
     public static function failures(string|int|EnvFailure ...$values): array
     {
-        return array_values(array_filter(
+        $failures = array_values(array_filter(
             $values,
             static fn (string|int|EnvFailure $value): bool => $value instanceof EnvFailure,
         ));
+        if ($failures === []) {
+            throw new \LogicException('Environment::failures() was called without a failure');
+        }
+
+        return $failures;
     }
 
     /** The variable as an integer: optional `-`, digits, no leading zero, fits 64 bits. */

@@ -62,11 +62,19 @@ final class EnvironmentTest extends TestCase
     {
         $env = Environment::of(['A' => 'x', 'N' => 'many']);
 
-        self::assertSame([], Environment::failures($env->string('A'), 5));
         self::assertEquals(
             [new EnvFailure('N', EnvError::NotAnInt), new EnvFailure('M', EnvError::NotSet)],
             Environment::failures($env->string('A'), $env->int('N'), $env->string('M')),
         );
+    }
+
+    public function testCollectingWithoutAFailureIsALogicError(): void
+    {
+        $env = Environment::of(['A' => 'x']);
+
+        $this->expectException(\LogicException::class);
+        $this->expectExceptionMessage('Environment::failures() was called without a failure');
+        Environment::failures($env->string('A'), 5);
     }
 
     public function testReadsTheProcessEnvironment(): void

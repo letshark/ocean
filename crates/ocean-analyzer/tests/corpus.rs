@@ -367,8 +367,8 @@ fn oceans_rules_report_exactly_what_their_fixtures_annotate() {
     assert_eq!(
         totals,
         Totals {
-            files: 6,
-            expected: 91,
+            files: 8,
+            expected: 108,
             gaps: 2,
             false_positives: 0
         }

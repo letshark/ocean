@@ -26,6 +26,7 @@ use mago_span::Span;
 
 use crate::{CheckError, Diagnostic, Label, Project, Range, Severity, Tool};
 
+mod pragmas;
 mod rules;
 
 /// The prelude `build.rs` built.
@@ -98,6 +99,7 @@ fn check(workspace: &Path, project: &Project, tool: Tool) -> Result<Vec<Diagnost
                 .map_err(|_| CheckError::Prelude("decoding panicked".to_owned()))?
                 .map_err(|error| CheckError::Prelude(error.to_string()))?;
             let mut database = database.map_err(|error| CheckError::Load(error.to_string()))?;
+            let pragmas = pragmas::neutralize(&mut database);
             database.merge_base(prelude);
             let config = &orchestrator.config;
             // Mago's default plugins, as its orchestrator would create
@@ -127,12 +129,15 @@ fn check(workspace: &Path, project: &Project, tool: Tool) -> Result<Vec<Diagnost
             let ocean = findings.take();
             issues.retain(|issue| !rules::repeats(issue, &ocean));
             issues.extend(rules::resolve(ocean, &database.read_only()));
+            issues.extend(pragmas);
             (database, issues)
         }
         Tool::Lint => {
-            let database = orchestrator
+            let mut database = orchestrator
                 .load_database(workspace, false, None, None)
                 .map_err(|error| CheckError::Load(error.to_string()))?;
+            // Neutralized for the linter too; the analysis reports them.
+            pragmas::neutralize(&mut database);
             let issues: Vec<Issue> = orchestrator
                 .get_lint_service(database.read_only())
                 .lint(LintMode::Full, None)
@@ -145,7 +150,7 @@ fn check(workspace: &Path, project: &Project, tool: Tool) -> Result<Vec<Diagnost
     let files = database.read_only();
     let mut diagnostics: Vec<Diagnostic> = issues
         .into_iter()
-        .map(|issue| diagnostic(&files, tool, issue))
+        .map(|issue| diagnostic(&files, workspace, tool, issue))
         .collect();
     diagnostics.sort_by(|a, b| {
         (&a.file, a.range, &a.code, &a.message).cmp(&(&b.file, b.range, &b.code, &b.message))
@@ -153,45 +158,81 @@ fn check(workspace: &Path, project: &Project, tool: Tool) -> Result<Vec<Diagnost
     Ok(diagnostics)
 }
 
-/// Every code Mago's analyzer and linter can report, as this Mago version
-/// has them; the linter's rules count whether enabled or not.
-pub fn codes() -> Vec<&'static str> {
-    let settings = mago_linter::settings::Settings {
+/// Mago's linter rules Ocean switches off (ADR-0008): file layout (the file
+/// name, one class per file) and named literal arguments. The one list:
+/// the linter is configured from it, and `ocean.toml` refuses a level for
+/// these codes, which would do nothing.
+pub const OFF: [&str; 3] = [
+    "file-name",
+    "single-class-per-file",
+    "literal-named-argument",
+];
+
+/// The codes of this Mago version, as `ocean.toml` meets them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Codes {
+    /// What the analyzer and the linter, as Ocean runs them, can report.
+    pub reported: Vec<&'static str>,
+    /// Linter rules that do not run in Ocean: [`OFF`], and the rules Mago
+    /// itself leaves off by default or for lack of an integration.
+    pub not_run: Vec<&'static str>,
+}
+
+/// The analyzer's codes and the linter's rules, as Ocean runs them.
+pub fn codes() -> Codes {
+    let settings = linter_settings();
+    let run: Vec<&'static str> = AnyRule::get_all_for(&settings, None, false)
+        .iter()
+        .map(|(rule, _)| rule.code())
+        .collect();
+    let not_run = AnyRule::get_all_for(&settings, None, true)
+        .iter()
+        .map(|(rule, _)| rule.code())
+        .filter(|code| !run.contains(code))
+        .collect();
+    Codes {
+        reported: IssueCode::all()
+            .iter()
+            .map(IssueCode::as_str)
+            .chain(run)
+            .collect(),
+        not_run,
+    }
+}
+
+/// Switches off the linter rule `code`; false for a code not listed here.
+fn switch_off(rules: &mut mago_linter::settings::RulesSettings, code: &str) -> bool {
+    match code {
+        "file-name" => rules.file_name.enabled = false,
+        "single-class-per-file" => rules.single_class_per_file.enabled = false,
+        "literal-named-argument" => rules.literal_named_argument.enabled = false,
+        _ => return false,
+    }
+    true
+}
+
+/// The linter's settings for PHP 8.5: Mago's defaults, without [`OFF`],
+/// and with camelCase function names.
+fn linter_settings() -> mago_linter::settings::Settings {
+    let mut settings = mago_linter::settings::Settings {
         php_version: PHPVersion::PHP85,
         ..mago_linter::settings::Settings::default()
     };
-    IssueCode::all()
-        .iter()
-        .map(IssueCode::as_str)
-        .chain(
-            AnyRule::get_all_for(&settings, None, true)
-                .iter()
-                .map(|(rule, _)| rule.code()),
-        )
-        .collect()
+    for code in OFF {
+        switch_off(&mut settings.rules, code);
+    }
+    settings.rules.function_name.config.camel = true;
+    settings
 }
 
 /// Mago's settings for PHP 8.5, as ADR-0008 settled them: the analyzer
-/// with its defaults; the linter without the rules about file layout (file
-/// name, one class per file) and named literal arguments, and with
-/// camelCase function names. Lint levels from `ocean.toml` replace this
-/// choice with `sea check`.
+/// with its defaults, the linter as [`linter_settings`] has it.
 #[expect(
     clippy::default_trait_access,
     reason = "glob, parser, guard and formatter settings stay at their defaults; naming their types would add four direct dependencies"
 )]
 fn configuration(project: &Project) -> OrchestratorConfiguration<'static> {
     let php_version = PHPVersion::PHP85;
-    let mut linter_settings = mago_linter::settings::Settings {
-        php_version,
-        ..Default::default()
-    };
-    let rules = &mut linter_settings.rules;
-    rules.file_name.enabled = false;
-    rules.single_class_per_file.enabled = false;
-    rules.literal_named_argument.enabled = false;
-    rules.function_name.config.camel = true;
-
     OrchestratorConfiguration {
         php_version,
         paths: project.paths.clone(),
@@ -202,7 +243,7 @@ fn configuration(project: &Project) -> OrchestratorConfiguration<'static> {
         glob: Default::default(),
         parser_settings: Default::default(),
         analyzer_settings: mago_analyzer::settings::Settings::new(php_version),
-        linter_settings,
+        linter_settings: linter_settings(),
         guard_settings: Default::default(),
         formatter_settings: Default::default(),
         disable_default_analyzer_plugins: false,
@@ -212,16 +253,22 @@ fn configuration(project: &Project) -> OrchestratorConfiguration<'static> {
     }
 }
 
-/// `issue` with its labels, the primary one first, located by file name,
-/// lines and columns. The diagnostic's own place is its primary label's
-/// (or its first label's, when none is primary).
-fn diagnostic(files: &impl DatabaseReader, tool: Tool, issue: Issue) -> Diagnostic {
+/// `issue` with its labels, the primary one first, located by file name
+/// (relative to `workspace`), lines and columns. The diagnostic's own place
+/// is its primary label's (or its first label's, when none is primary).
+fn diagnostic(
+    files: &impl DatabaseReader,
+    workspace: &Path,
+    tool: Tool,
+    issue: Issue,
+) -> Diagnostic {
     let mut annotations = issue.annotations;
     annotations.sort_by_key(|annotation| annotation.kind != AnnotationKind::Primary);
     let labels: Vec<Label> = annotations
         .into_iter()
         .filter_map(|annotation| {
             let (file, range) = locate(files, annotation.span)?;
+            let file = relative(&file, workspace);
             Some(Label {
                 primary: annotation.kind == AnnotationKind::Primary,
                 file,
@@ -284,6 +331,47 @@ fn locate(files: &impl DatabaseReader, span: Span) -> Option<(String, Range)> {
     ))
 }
 
+/// `name` relative to `workspace`. Mago names a file inside the workspace
+/// relative to it, and one outside (an `--include` such as `../src`)
+/// absolute; this writes the second relative too (`../src/A.php`), so
+/// every path of a report has one form. When no relative path can be
+/// written (another drive), `name` stays as it is.
+fn relative(name: &str, workspace: &Path) -> String {
+    /// `path`'s components with `.` dropped and `..` applied.
+    fn normal(path: &Path) -> Vec<std::path::Component<'_>> {
+        let mut parts = Vec::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    parts.pop();
+                }
+                other => parts.push(other),
+            }
+        }
+        parts
+    }
+    let path = Path::new(name);
+    if !path.is_absolute() {
+        return name.to_owned();
+    }
+    let Ok(base) = std::path::absolute(workspace) else {
+        return name.to_owned();
+    };
+    let (base, path) = (normal(&base), normal(path));
+    let common = base.iter().zip(&path).take_while(|(a, b)| a == b).count();
+    if common == 0 {
+        return name.to_owned();
+    }
+    let mut parts: Vec<String> = vec!["..".to_owned(); base.len() - common];
+    parts.extend(
+        path[common..]
+            .iter()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned()),
+    );
+    parts.join("/")
+}
+
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
@@ -292,8 +380,38 @@ mod tests {
     use mago_database::file::File;
     use mago_span::{Position, Span};
 
-    use super::locate;
+    use super::{AnyRule, OFF, codes, linter_settings, locate, relative, switch_off};
     use crate::Range;
+
+    #[test]
+    fn every_rule_ocean_switches_off_does_not_run() {
+        let mut rules = mago_linter::settings::Settings::default().rules;
+        for code in OFF {
+            assert!(switch_off(&mut rules, code), "{code} has no switch");
+        }
+        let codes = codes();
+        for code in OFF {
+            assert!(codes.not_run.contains(&code), "{code} runs");
+            assert!(!codes.reported.contains(&code), "{code} is reported");
+        }
+        // The settings switch nothing else off.
+        let all = AnyRule::get_all_for(&linter_settings(), None, true).len();
+        let run = AnyRule::get_all_for(&linter_settings(), None, false).len();
+        assert_eq!(all - run, codes.not_run.len());
+    }
+
+    #[test]
+    fn a_path_outside_the_workspace_is_written_relative_to_it() {
+        let workspace = std::env::current_dir().expect("a working directory");
+        let outside = workspace.join("../lib/A.php");
+        assert_eq!(
+            relative(&outside.to_string_lossy(), &workspace),
+            "../lib/A.php"
+        );
+        let inside = workspace.join("src/B.php");
+        assert_eq!(relative(&inside.to_string_lossy(), &workspace), "src/B.php");
+        assert_eq!(relative("src/C.php", &workspace), "src/C.php");
+    }
 
     #[test]
     fn columns_count_characters_and_ranges_end_after_the_span() {

@@ -25,6 +25,8 @@ mago-prelude = { version = "=1.59.0", features = ["serde"] }
 mago-reporting = "=1.59.0"
 mago-span = "=1.59.0"
 mago-syntax = "=1.59.0"
+# The lexer's input type, to find Mago's comment pragmas in comment tokens.
+mago-syntax-core = "=1.59.0"
 # Mago parallelizes with rayon; the analyzer runs it on a pool of its own,
 # sized with its stacks.
 rayon = "=1.12.0"

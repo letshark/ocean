@@ -65,9 +65,8 @@ impl Levels {
     ///
     /// # Errors
     ///
-    /// [`UnknownCode`] for the first code that is neither Mago's nor one of
-    /// Ocean's lints.
-    pub fn new(warnings: Level, codes: BTreeMap<String, Level>) -> Result<Self, UnknownCode> {
+    /// [`CodeError`] for the first code that no check reports.
+    pub fn new(warnings: Level, codes: BTreeMap<String, Level>) -> Result<Self, CodeError> {
         for code in codes.keys() {
             check_code(code)?;
         }
@@ -99,59 +98,108 @@ impl Levels {
 /// the code list's test shows (`tests/codes.rs`).
 pub const RENAMED: &[(&str, &str)] = &[("static-variable", "static-state")];
 
-/// A code in `ocean.toml` that no check reports.
+/// Why `ocean.toml` cannot set a code.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnknownCode {
-    pub code: String,
-    /// The code it was renamed to.
-    pub renamed_to: Option<&'static str>,
-    /// The closest known code, when one is close.
-    pub closest: Option<&'static str>,
+pub enum CodeError {
+    /// No check knows the code.
+    Unknown {
+        code: String,
+        /// The code it was renamed to.
+        renamed_to: Option<&'static str>,
+        /// The closest code that is reported, when one is close.
+        closest: Option<&'static str>,
+    },
+    /// A linter rule that does not run in Ocean: a level would do nothing.
+    NotRun {
+        code: String,
+        /// Whether Ocean switches it off ([`switched_off`]), rather than
+        /// Mago leaving it off.
+        by_ocean: bool,
+    },
 }
 
-impl fmt::Display for UnknownCode {
+impl fmt::Display for CodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "unknown lint `{}`", self.code)?;
-        if let Some(renamed) = self.renamed_to {
-            write!(f, ": it was renamed to `{renamed}`")
-        } else if let Some(closest) = self.closest {
-            write!(f, ": did you mean `{closest}`?")
-        } else {
-            Ok(())
+        match self {
+            Self::Unknown {
+                code,
+                renamed_to,
+                closest,
+            } => {
+                write!(f, "unknown lint `{code}`")?;
+                if let Some(renamed) = renamed_to {
+                    write!(f, ": it was renamed to `{renamed}`")
+                } else if let Some(closest) = closest {
+                    write!(f, ": did you mean `{closest}`?")
+                } else {
+                    Ok(())
+                }
+            }
+            Self::NotRun { code, by_ocean } => write!(
+                f,
+                "`{code}` is {}, so a level for it would do nothing",
+                if *by_ocean {
+                    "a Mago rule Ocean switches off"
+                } else {
+                    "a Mago rule that does not run in Ocean"
+                }
+            ),
         }
     }
 }
 
-impl std::error::Error for UnknownCode {}
+impl std::error::Error for CodeError {}
 
 /// Every code a check can report and `ocean.toml` can set: Mago's
-/// analyzer and linter codes, as the pinned Mago version has them, and
-/// Ocean's lints. Sorted.
+/// analyzer codes and the linter rules Ocean runs, as the pinned Mago
+/// version has them, and Ocean's lints. Sorted.
 #[must_use]
 pub fn known_codes() -> Vec<&'static str> {
-    let mut codes = mago::codes();
+    let mut codes = mago::codes().reported;
     codes.extend(Lint::ALL.map(Lint::code));
     codes.sort_unstable();
     codes.dedup();
     codes
 }
 
-/// Whether `code` is known, and if not, what it may have meant.
+/// The linter rules that do not run in Ocean, whose codes `ocean.toml`
+/// refuses. Sorted.
+#[must_use]
+pub fn not_run_codes() -> Vec<&'static str> {
+    let mut codes = mago::codes().not_run;
+    codes.sort_unstable();
+    codes
+}
+
+/// The linter rules Ocean switches off (ADR-0008).
+#[must_use]
+pub fn switched_off() -> &'static [&'static str] {
+    &mago::OFF
+}
+
+/// Whether `ocean.toml` can set `code`, and if not, why.
 ///
 /// # Errors
 ///
-/// [`UnknownCode`] when no check reports `code`.
-pub fn check_code(code: &str) -> Result<(), UnknownCode> {
+/// [`CodeError`] when no check reports `code`.
+pub fn check_code(code: &str) -> Result<(), CodeError> {
     let known = known_codes();
     if known.contains(&code) {
         return Ok(());
+    }
+    if not_run_codes().contains(&code) {
+        return Err(CodeError::NotRun {
+            code: code.to_owned(),
+            by_ocean: switched_off().contains(&code),
+        });
     }
     let renamed_to = RENAMED
         .iter()
         .find(|(old, _)| *old == code)
         .map(|(_, new)| *new);
     // Close: at most a third of the name differs (two typos in
-    // `unused-result`), and at least one edit is allowed.
+    // `unused-result`), and at least one edit is allowed. Only codes that
+    // are reported are suggested.
     let limit = (code.chars().count() / 3).max(1);
     let closest = known
         .into_iter()
@@ -159,7 +207,7 @@ pub fn check_code(code: &str) -> Result<(), UnknownCode> {
         .filter(|(distance, _)| *distance <= limit)
         .min()
         .map(|(_, candidate)| candidate);
-    Err(UnknownCode {
+    Err(CodeError::Unknown {
         code: code.to_owned(),
         renamed_to,
         closest,
@@ -262,6 +310,49 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_rule_that_does_not_run_is_refused_and_never_suggested() {
+        assert_eq!(
+            check_code("file-name").map_err(|error| error.to_string()),
+            Err(
+                "`file-name` is a Mago rule Ocean switches off, so a level for it would do nothing"
+                    .to_owned()
+            )
+        );
+        for code in switched_off() {
+            assert_eq!(
+                check_code(code),
+                Err(CodeError::NotRun {
+                    code: (*code).to_owned(),
+                    by_ocean: true
+                })
+            );
+        }
+        let known = known_codes();
+        let not_run = not_run_codes();
+        assert!(
+            not_run.len() > switched_off().len(),
+            "Mago leaves some rules off too"
+        );
+        for code in &not_run {
+            assert!(!known.contains(code), "{code} is both");
+            if !switched_off().contains(code) {
+                assert!(matches!(
+                    check_code(code),
+                    Err(CodeError::NotRun {
+                        by_ocean: false,
+                        ..
+                    })
+                ));
+            }
+        }
+        // A typo of a rule that does not run is not led to it.
+        match check_code("file-nam") {
+            Err(CodeError::Unknown { closest, .. }) => assert_ne!(closest, Some("file-name")),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

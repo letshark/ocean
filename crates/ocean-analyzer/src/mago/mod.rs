@@ -15,6 +15,7 @@ use std::sync::Arc;
 use mago_analyzer::code::IssueCode;
 use mago_analyzer::plugin::create_registry_with_plugins;
 use mago_database::DatabaseReader;
+use mago_database::file::FileType;
 use mago_linter::rule::AnyRule;
 use mago_orchestrator::service::analysis::AnalysisService;
 use mago_orchestrator::service::lint::LintMode;
@@ -80,6 +81,9 @@ impl Analyzer {
 
 /// [`Analyzer::check`], on the current rayon pool.
 fn check(workspace: &Path, project: &Project, tool: Tool) -> Result<Vec<Diagnostic>, CheckError> {
+    if project.paths.is_empty() {
+        return Err(CheckError::Nothing);
+    }
     let orchestrator = Orchestrator::new(configuration(project));
     let (database, issues) = match tool {
         Tool::Analyze => {
@@ -147,6 +151,9 @@ fn check(workspace: &Path, project: &Project, tool: Tool) -> Result<Vec<Diagnost
             (database, issues)
         }
     };
+    if database.files_with_type(FileType::Host).next().is_none() {
+        return Err(CheckError::Nothing);
+    }
     let files = database.read_only();
     let mut diagnostics: Vec<Diagnostic> = issues
         .into_iter()
@@ -381,7 +388,7 @@ mod tests {
     use mago_span::{Position, Span};
 
     use super::{AnyRule, OFF, codes, linter_settings, locate, relative, switch_off};
-    use crate::Range;
+    use crate::{Analyzer, CheckError, Project, Range, Tool};
 
     #[test]
     fn every_rule_ocean_switches_off_does_not_run() {
@@ -398,6 +405,33 @@ mod tests {
         let all = AnyRule::get_all_for(&linter_settings(), None, true).len();
         let run = AnyRule::get_all_for(&linter_settings(), None, false).len();
         assert_eq!(all - run, codes.not_run.len());
+    }
+
+    #[test]
+    fn a_project_with_no_php_file_to_check_is_refused() {
+        let workspace =
+            std::env::temp_dir().join(format!("ocean-analyzer-nothing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&workspace);
+        std::fs::create_dir_all(workspace.join("src")).expect("a directory");
+        std::fs::write(workspace.join("src/notes.txt"), "not PHP").expect("a file");
+        std::fs::create_dir_all(workspace.join("lib")).expect("a directory");
+        std::fs::write(workspace.join("lib/A.php"), "<?php\n").expect("a file");
+        let analyzer = Analyzer::new(None).expect("threads");
+        let project = |paths: &[&str]| Project {
+            paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+            includes: vec!["lib".to_owned()],
+        };
+        for tool in [Tool::Analyze, Tool::Lint] {
+            assert_eq!(
+                analyzer.check(&workspace, &project(&["src"]), tool),
+                Err(CheckError::Nothing)
+            );
+            assert_eq!(
+                analyzer.check(&workspace, &project(&[]), tool),
+                Err(CheckError::Nothing)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 
     #[test]

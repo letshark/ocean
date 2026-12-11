@@ -102,7 +102,11 @@ fn pragma_offsets(file: mago_database::file::FileId, contents: &[u8]) -> Vec<usi
 
 #[cfg(test)]
 mod tests {
-    use mago_database::file::FileId;
+    use mago_allocator::LocalArena;
+    use mago_collector::pragma::Pragma;
+    use mago_database::file::{File, FileId};
+    use mago_span::HasSpan;
+    use mago_syntax::parser::parse_file;
 
     use super::*;
 
@@ -140,5 +144,48 @@ mod tests {
             $a = '// @mago-ignore analysis:a';\n\
             /* text, then\n   more @mago-expect */\n";
         assert_eq!(found(source), Vec::<&str>::new());
+    }
+
+    /// The scan copies Mago's reading of a pragma, so Mago's own collector
+    /// must find exactly the same well-formed ones: a Mago release that
+    /// reads pragmas differently fails here. (A malformed one, which Mago
+    /// drops, is still neutralized and reported.)
+    #[test]
+    fn the_scan_finds_what_magos_collector_reads() {
+        let probes = [
+            include_str!("../../tests/fixtures/rules/comment_pragma.bad.php"),
+            // CRLF line endings.
+            "<?php\r\n// @mago-ignore analysis:a\r\n/**\r\n * @mago-expect analysis:b\r\n */\r\nf();\r\n",
+            // A tab or a form feed before the `@`, tabs around the `*`.
+            "<?php\n//\t@mago-ignore analysis:a\n/*\n\t*\t@mago-ignore analysis:b */\n//\x0C@mago-ignore analysis:c\n",
+            // What Mago does not read: a vertical tab, a non-breaking
+            // space, two stars, upper case.
+            "<?php\n//\x0B@mago-ignore analysis:a\n// \u{a0}@mago-ignore analysis:b\n/*\n ** @mago-ignore analysis:c */\n// @MAGO-IGNORE analysis:d\n",
+            // A heredoc is not a comment; a comment after an attribute is.
+            "<?php\n$a = <<<EOT\n// @mago-ignore analysis:a\nEOT;\n#[\\Deprecated] // @mago-ignore analysis:b\nfunction g(): void {}\n",
+        ];
+        let mut total = 0;
+        for source in probes {
+            let arena = LocalArena::new();
+            let file = File::ephemeral(
+                Cow::Borrowed(b"a.php"),
+                Cow::Owned(source.as_bytes().to_vec()),
+            );
+            let program = parse_file(&arena, &file);
+            let magos: Vec<usize> = Pragma::extract(
+                &arena,
+                &file,
+                program.trivia.as_slice(),
+                &["analysis", "analyzer", "analyser", "lint", "linter"],
+            )
+            .iter()
+            .map(|pragma| pragma.span.start_offset() as usize)
+            .collect();
+            assert_eq!(pragma_offsets(file.id, &file.contents), magos, "{source}");
+            total += magos.len();
+        }
+        // The fixture's seven, two with CRLF, three with tabs and a form
+        // feed, none Mago does not read, one after an attribute.
+        assert_eq!(total, 13);
     }
 }

@@ -39,7 +39,7 @@ function docblock(): void
 
 function everything(): void
 {
-    // @mago-ignore all // expect: comment-pragma
+    /* @mago-ignore all */ // expect: comment-pragma
     undefined_six(); // expect: non-existent-function
 }
 

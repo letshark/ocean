@@ -141,7 +141,7 @@ impl fmt::Display for CodeError {
                 if *by_ocean {
                     "a Mago rule Ocean switches off"
                 } else {
-                    "a Mago rule that does not run in Ocean"
+                    "a Mago rule that Mago leaves off and Ocean does not turn on"
                 }
             ),
         }
@@ -320,6 +320,10 @@ mod tests {
                 "`file-name` is a Mago rule Ocean switches off, so a level for it would do nothing"
                     .to_owned()
             )
+        );
+        assert_eq!(
+            check_code("ambiguous-constant-access").map_err(|error| error.to_string()),
+            Err("`ambiguous-constant-access` is a Mago rule that Mago leaves off and Ocean does not turn on, so a level for it would do nothing".to_owned())
         );
         for code in switched_off() {
             assert_eq!(

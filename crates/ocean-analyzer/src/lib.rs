@@ -50,7 +50,10 @@ impl Lint {
     }
 }
 
-/// What to check, as paths relative to the workspace.
+/// What to check, as paths relative to the workspace or absolute.
+///
+/// A file both checked and included is one or the other by how specific
+/// Mago finds each spelling, so a caller keeps the two apart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Project {
     /// Files and directories that are checked.
@@ -133,6 +136,9 @@ pub enum CheckError {
     Load(String),
     /// The analysis or the lint itself failed.
     Run(String),
+    /// The checked paths hold no PHP file: a check would pass having read
+    /// nothing.
+    Nothing,
 }
 
 impl fmt::Display for CheckError {
@@ -142,6 +148,7 @@ impl fmt::Display for CheckError {
             Self::Prelude(reason) => write!(f, "cannot decode the embedded prelude: {reason}"),
             Self::Load(reason) => write!(f, "cannot load the project: {reason}"),
             Self::Run(reason) => write!(f, "the check failed: {reason}"),
+            Self::Nothing => f.write_str("nothing to check: the checked paths hold no PHP file"),
         }
     }
 }

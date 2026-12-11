@@ -1436,8 +1436,10 @@ dependencies = [
 name = "ocean-analyzer"
 version = "0.1.0"
 dependencies = [
+ "mago-allocator",
  "mago-analyzer",
  "mago-codex",
+ "mago-collector",
  "mago-database",
  "mago-linter",
  "mago-orchestrator",

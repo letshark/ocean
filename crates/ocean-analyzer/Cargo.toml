@@ -31,6 +31,12 @@ mago-syntax-core = "=1.59.0"
 # sized with its stacks.
 rayon = "=1.12.0"
 
+[dev-dependencies]
+# Mago's own pragma reader, to hold the comment-pragma scan to it. Both are
+# already in the tree, under mago-analyzer and mago-linter.
+mago-allocator = "=1.59.0"
+mago-collector = "=1.59.0"
+
 [build-dependencies]
 # The prelude (PHP's own functions, classes and extensions) is built here,
 # once, and embedded, so a check only decodes it.

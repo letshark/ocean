@@ -52,9 +52,18 @@ docker build --build-context phpunit=DIR -f docker/ci.Dockerfile .
 
 ## Static analysis: `sea check`
 
+Until releases ship binaries, build `sea` from this repository (Rust
+1.99.1, as pinned):
+
+```sh
+cargo build --release -p ocean-cli     # target/release/sea
+```
+
 `sea check`, run from an application's root, checks `src/` (or the
 paths given) with Mago's analyzer and linter and Ocean's own lints, and
-reads `vendor/` for declarations only:
+reads `vendor/` and `--include` paths for declarations only. A path is
+either checked or included: an `--include` that is, holds or is inside
+a checked path is refused.
 
 ```sh
 sea check [--format text|json|github] [--profile dev] [--threads N] [--include PATH]... [PATH]...
@@ -62,8 +71,8 @@ sea check [--format text|json|github] [--profile dev] [--threads N] [--include P
 
 It exits 0 when nothing is reported as an error, 1 when something is,
 and 2 when the check cannot run. `--format json` writes one versioned
-object (`"format": 1`); `--format github` writes annotations for GitHub
-Actions.
+object (`"format": 1`, documented in `crates/ocean-cli/src/report.rs`);
+`--format github` writes annotations for GitHub Actions.
 
 Ocean's lints:
 
@@ -73,8 +82,11 @@ Ocean's lints:
 | `blocking-call` | A call that blocks the worker: sleep, database, network, DNS, processes, file locks, mail |
 | `static-state` | A `static` variable, or a write to a static property, in code that runs per request |
 
-Type and syntax errors are always errors. Everything else is a warning,
-and warnings are errors unless `ocean.toml` says otherwise:
+Every report at error level is always an error: Mago's errors (syntax,
+types, undefined names, wrong arguments, ...), and Ocean's
+`invalid-allow` and `comment-pragma`. Reports at warning, help or note
+level, Ocean's lints among them, follow `ocean.toml`, and by default
+they are errors too:
 
 ```toml
 [build]
@@ -90,7 +102,8 @@ warnings = "warn"
 A code's level in `[build.lints]` comes first, then the selected
 profile's `warnings`, then `[build]`'s. Codes are Ocean's lints and
 Mago's codes; an unknown one is an error that names the closest known
-code.
+code, and a Mago linter rule that does not run in Ocean (`file-name`,
+for one) cannot be given a level.
 
 `blocking-call` is `deny` by default, and Ocean's async drivers come
 after v0.1. Until an application can move its database or HTTP calls to
@@ -104,13 +117,17 @@ blocking-call = "warn"
 Or allow one place, with the reason, where the call is right:
 
 ```php
+use Ocean\Lint\Allow;
+
 #[Allow('blocking-call', reason: 'runs once at worker boot, before any request')]
 function warmUp(): void { /* ... */ }
 ```
 
 An allowance covers the function, method or closure it is on, or a
-class's methods; a closure needs its own. There is no comment pragma and
-no baseline.
+class's methods; a closure needs its own. Its lint is written as a
+string literal. There is no baseline, and Mago's comment pragmas
+(`@mago-ignore`, `@mago-expect`) are not read: each is reported as a
+`comment-pragma` error, and what it names is reported as usual.
 
 ## Platforms
 

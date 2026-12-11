@@ -15,6 +15,20 @@ fn prints_the_version() {
 }
 
 #[test]
+fn help_prints_the_usage() {
+    for flag in ["--help", "-h"] {
+        let out = Command::new(BIN).arg(flag).output().expect("binary runs");
+        assert!(out.status.success(), "{flag}: {:?}", out.status);
+        assert!(out.stderr.is_empty(), "{flag}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout)
+                .starts_with("usage: sea --version\n       sea check "),
+            "{flag}"
+        );
+    }
+}
+
+#[test]
 fn rejects_other_arguments() {
     for args in [&[][..], &["serve"], &["--version", "extra"]] {
         let out = Command::new(BIN).args(args).output().expect("binary runs");

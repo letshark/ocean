@@ -102,8 +102,29 @@ pub fn run(options: &Options, root: &Path) -> Result<Vec<Reported>, Failure> {
             return Err(Failure(format!("no such path: {path}")));
         }
     }
+    // A path is either checked or read for declarations: Mago would let an
+    // include win and check nothing there.
+    for include in &options.includes {
+        if let Some(path) = options
+            .paths
+            .iter()
+            .find(|path| overlap(root, path, include))
+        {
+            return Err(Failure(format!(
+                "--include {include} overlaps the checked path {path}: a path is either checked or read for declarations"
+            )));
+        }
+    }
     let mut includes = options.includes.clone();
-    if root.join("vendor").is_dir() && !includes.iter().any(|include| include == "vendor") {
+    if root.join("vendor").is_dir()
+        && !includes
+            .iter()
+            .any(|include| overlap(root, include, "vendor"))
+        && !options
+            .paths
+            .iter()
+            .any(|path| overlap(root, path, "vendor"))
+    {
         includes.push("vendor".to_owned());
     }
     let project = Project {
@@ -130,8 +151,36 @@ pub fn run(options: &Options, root: &Path) -> Result<Vec<Reported>, Failure> {
     Ok(reported)
 }
 
+/// Whether `a` and `b` (relative to `root`) are the same path or one holds
+/// the other, compared after `.` and `..` are applied.
+fn overlap(root: &Path, a: &str, b: &str) -> bool {
+    let normal = |path: &str| {
+        let mut parts: Vec<std::path::Component<'_>> = Vec::new();
+        for component in Path::new(path).components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir
+                    if parts
+                        .last()
+                        .is_some_and(|last| matches!(last, std::path::Component::Normal(_))) =>
+                {
+                    parts.pop();
+                }
+                other => parts.push(other),
+            }
+        }
+        root.join(parts.iter().collect::<std::path::PathBuf>())
+    };
+    let (a, b) = (normal(a), normal(b));
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
 /// `sea check ARGS`: prints the report and returns the exit code.
 pub fn main(args: &[String]) -> u8 {
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("usage: {USAGE}");
+        return 0;
+    }
     let options = match Options::parse(args) {
         Ok(options) => options,
         Err(reason) => {
@@ -189,6 +238,19 @@ mod tests {
         assert_eq!(options.threads, NonZeroUsize::new(4));
         assert_eq!(options.paths, ["app", "lib"]);
         assert_eq!(options.includes, ["stubs"]);
+    }
+
+    #[test]
+    fn paths_overlap_when_one_holds_the_other() {
+        let root = Path::new("/app");
+        assert!(overlap(root, "src", "src"));
+        assert!(overlap(root, "src", "./src/"));
+        assert!(overlap(root, "src", "src/../src"));
+        assert!(overlap(root, "src/Domain", "src"));
+        assert!(overlap(root, ".", "vendor"));
+        assert!(!overlap(root, "src", "vendor"));
+        assert!(!overlap(root, "src", "../../src"));
+        assert!(!overlap(root, "src", "srcs"));
     }
 
     #[test]

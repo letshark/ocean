@@ -7,11 +7,34 @@
 //!   with its number;
 //! - `github`, workflow commands that GitHub Actions shows as annotations
 //!   on the changed lines.
+//!
+//! The JSON report, format 1:
+//!
+//! ```text
+//! { "format": 1, "errors": N, "warnings": N, "diagnostics": [ {
+//!     "severity": "error" | "warning",   what it is after ocean.toml
+//!     "level": "error" | "warning" | "help" | "note",
+//!                                        what the check reported; at
+//!                                        "error", ocean.toml cannot
+//!                                        lower it
+//!     "code": string | null,
+//!     "message": string,
+//!     "file": string,                    relative to the root, `/`;
+//!                                        "" without a location
+//!     "range": { "line", "column", "end_line", "end_column" },
+//!                                        1-based, the end exclusive,
+//!                                        columns in characters (Unicode
+//!                                        scalar values, not UTF-16)
+//!     "labels": [ { "primary", "file", "range", "message": string | null } ],
+//!     "help": string | null,
+//!     "notes": [ string ],
+//!     "tool": "analyze" | "lint" } ] }
+//! ```
 
 use std::fmt::Write as _;
 
 use ocean_analyzer::levels::Outcome;
-use ocean_analyzer::{Diagnostic, Range, Tool};
+use ocean_analyzer::{Diagnostic, Range, Severity, Tool};
 use serde_json::{Value, json};
 
 /// The JSON report's format version.
@@ -134,6 +157,12 @@ fn json(reported: &[Reported]) -> String {
         .map(|(outcome, diagnostic)| {
             json!({
                 "severity": severity(*outcome),
+                "level": match diagnostic.severity {
+                    Severity::Error => "error",
+                    Severity::Warning => "warning",
+                    Severity::Help => "help",
+                    Severity::Note => "note",
+                },
                 "code": diagnostic.code,
                 "message": diagnostic.message,
                 "file": diagnostic.file,
@@ -208,7 +237,7 @@ fn github(reported: &[Reported]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use ocean_analyzer::{Label, Severity};
+    use ocean_analyzer::Label;
 
     use super::*;
 
@@ -287,6 +316,9 @@ mod tests {
         );
         let first = &report["diagnostics"][0];
         assert_eq!(first["severity"], "error");
+        // A warning made an error by ocean.toml: its own level says so.
+        assert_eq!(first["level"], "warning");
+        assert_eq!(report["diagnostics"][1]["level"], "help");
         assert_eq!(first["code"], "unused-result");
         assert_eq!(
             first["range"],

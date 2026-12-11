@@ -188,3 +188,73 @@ fn github_writes_one_annotation_per_diagnostic() {
     );
     assert_eq!(out.lines().count(), 1, "{out}");
 }
+
+#[test]
+fn an_include_that_overlaps_a_checked_path_is_refused() {
+    let refused = |name: &str, args: &[&str], include: &str, path: &str| {
+        let root = application(name, &[("src/Domain/Math.php", CLEAN)]);
+        assert_eq!(
+            sea(&root, args),
+            (
+                Some(2),
+                String::new(),
+                format!(
+                    "sea check: --include {include} overlaps the checked path {path}: a path is either checked or read for declarations\n"
+                )
+            ),
+            "{args:?}"
+        );
+    };
+    refused("same", &["--include", "src"], "src", "src");
+    refused(
+        "inner",
+        &["src", "--include", "./src/Domain"],
+        "./src/Domain",
+        "src",
+    );
+    refused(
+        "outer",
+        &["src/Domain", "--include", "src"],
+        "src",
+        "src/Domain",
+    );
+}
+
+#[test]
+fn help_prints_the_usage() {
+    let root = application("help", &[("src/Math.php", CLEAN)]);
+    let (code, out, err) = sea(&root, &["--help"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert!(
+        out.starts_with("usage: sea check [--format text|json|github]"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_comment_pragma_silences_nothing() {
+    let silenced = "<?php\n\ndeclare(strict_types=1);\n\nnamespace App;\n\nfunction call(): void\n{\n    // @mago-ignore analysis:non-existent-function\n    undefined_function();\n}\n";
+    let (code, out, _) = sea(&application("pragma", &[("src/Call.php", silenced)]), &[]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("error[comment-pragma]: Mago's comment pragmas are not read in Ocean.\n  --> src/Call.php:9:8\n"), "{out}");
+    assert!(out.contains("error[non-existent-function]"), "{out}");
+}
+
+#[test]
+fn a_rule_that_does_not_run_cannot_be_set() {
+    let root = application(
+        "off",
+        &[
+            ("src/Math.php", CLEAN),
+            ("ocean.toml", "[build.lints]\nfile-name = \"deny\"\n"),
+        ],
+    );
+    assert_eq!(
+        sea(&root, &[]),
+        (
+            Some(2),
+            String::new(),
+            "sea check: ocean.toml: [build.lints] `file-name` is a Mago rule Ocean switches off, so a level for it would do nothing\n".to_owned()
+        )
+    );
+}

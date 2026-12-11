@@ -13,6 +13,7 @@ pub enum Wait {
     Network,
     Dns,
     Database,
+    Lock,
     Mail,
 }
 
@@ -26,6 +27,7 @@ impl Wait {
             Self::Network => "waits for the network",
             Self::Dns => "waits for a DNS lookup",
             Self::Database => "waits for the database",
+            Self::Lock => "waits for a file lock another process may hold",
             Self::Mail => "waits for the mail transfer",
         }
     }
@@ -99,6 +101,28 @@ pub const FUNCTIONS: &[Function] = &[
     always("socket_recvfrom", Wait::Network),
     always("socket_select", Wait::Network),
     always("get_headers", Wait::Network),
+    always("ftp_connect", Wait::Network),
+    always("ftp_ssl_connect", Wait::Network),
+    always("ftp_login", Wait::Network),
+    always("ftp_get", Wait::Network),
+    always("ftp_fget", Wait::Network),
+    always("ftp_put", Wait::Network),
+    always("ftp_fput", Wait::Network),
+    always("ftp_append", Wait::Network),
+    always("ftp_nlist", Wait::Network),
+    always("ftp_rawlist", Wait::Network),
+    always("ftp_mlsd", Wait::Network),
+    always("ftp_delete", Wait::Network),
+    always("ftp_rename", Wait::Network),
+    always("ftp_mkdir", Wait::Network),
+    always("ftp_rmdir", Wait::Network),
+    always("ftp_chdir", Wait::Network),
+    always("ftp_size", Wait::Network),
+    always("ftp_mdtm", Wait::Network),
+    always("ftp_exec", Wait::Network),
+    always("ftp_raw", Wait::Network),
+    // Locks held by another process.
+    always("flock", Wait::Lock),
     // DNS.
     always("gethostbyname", Wait::Dns),
     always("gethostbynamel", Wait::Dns),
@@ -143,21 +167,29 @@ pub const FUNCTIONS: &[Function] = &[
     on_url("sha1_file", FILENAME),
     on_url("hash_file", &[(1, "filename")]),
     on_url("copy", &[(0, "from"), (1, "to")]),
+    on_url("simplexml_load_file", FILENAME),
+    on_url("get_meta_tags", FILENAME),
 ];
 
-/// A method that waits for the database, matched on the class that
-/// declares it, so subclasses are covered.
+/// A blocking method, matched on the class that declares it, so
+/// subclasses are covered. Static methods too (`PDO::connect()`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Method {
     pub class: &'static str,
     pub method: &'static str,
+    pub wait: Wait,
 }
 
 const fn method(class: &'static str, method: &'static str) -> Method {
-    Method { class, method }
+    Method {
+        class,
+        method,
+        wait: Wait::Database,
+    }
 }
 
 pub const METHODS: &[Method] = &[
+    method("pdo", "connect"),
     method("pdo", "exec"),
     method("pdo", "query"),
     method("pdo", "prepare"),
@@ -185,10 +217,42 @@ pub const METHODS: &[Method] = &[
     method("mysqli_stmt", "get_result"),
     method("mysqli_stmt", "store_result"),
     method("mysqli_stmt", "fetch"),
+    Method {
+        class: "soapclient",
+        method: "__soapcall",
+        wait: Wait::Network,
+    },
+    Method {
+        class: "soapclient",
+        method: "__dorequest",
+        wait: Wait::Network,
+    },
 ];
 
-/// Classes whose constructor opens a connection.
-pub const CONNECTING_CLASSES: &[&str] = &["PDO", "mysqli"];
+/// Classes whose constructor connects, and what it waits for: a database
+/// connection, or the WSDL a `SoapClient` fetches.
+pub const CONNECTING_CLASSES: &[(&str, Wait)] = &[
+    ("PDO", Wait::Database),
+    ("mysqli", Wait::Database),
+    ("SoapClient", Wait::Network),
+];
+
+/// Classes whose constructor opens a file, which blocks when one of these
+/// arguments (position, name) is a literal network URL.
+pub const OPENING_CLASSES: &[(&str, &[(usize, &str)])] = &[("SplFileObject", FILENAME)];
+
+/// The blocking method `class::method` resolves to, `class` being the
+/// declaring class or one of its subclasses, as `is_instance_of` tells.
+pub fn method_of(
+    class: &[u8],
+    method: &[u8],
+    is_instance_of: impl Fn(&[u8], &[u8]) -> bool,
+) -> Option<&'static Method> {
+    METHODS.iter().find(|entry| {
+        entry.method.as_bytes().eq_ignore_ascii_case(method)
+            && is_instance_of(class, entry.class.as_bytes())
+    })
+}
 
 /// URL schemes that reach the network through PHP's stream wrappers.
 const NETWORK_SCHEMES: &[&str] = &["http://", "https://", "ftp://", "ftps://"];

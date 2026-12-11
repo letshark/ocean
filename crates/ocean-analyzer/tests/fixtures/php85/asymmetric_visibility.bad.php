@@ -14,5 +14,5 @@ final class Counter
 function resetCounter(Counter $counter): void
 {
     $counter->count = 0; // expect: invalid-property-write
-    Counter::$instances = 0; // gap: invalid-property-write (asymmetric visibility on static properties, new in PHP 8.5, is not enforced)
+    Counter::$instances = 0; // expect: static-state // gap: invalid-property-write (asymmetric visibility on static properties, new in PHP 8.5, is not enforced)
 }

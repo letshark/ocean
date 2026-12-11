@@ -58,12 +58,36 @@ final readonly class Warmup
     public function run(): void
     {
         charge(1);
+        Result::err(PayError::Declined);
     }
+}
+
+/**
+ * @return Result<int, PayError>
+ */
+#[\NoDiscard]
+function chargeMarked(int $amount): Result
+{
+    return charge($amount);
+}
+
+/**
+ * An allowance covers Result's own #[\NoDiscard] methods and functions
+ * returning a Result: Mago's report of them is not left standing.
+ */
+#[Allow('unused-result', reason: 'results discarded on purpose, with their #[\NoDiscard] calls')]
+function discardOnPurpose(): void
+{
+    Result::ok(1);
+    Result::err(PayError::Declined);
+    charge(1)->map(static fn (int $amount): int => $amount * 2);
+    chargeMarked(1);
 }
 
 function main(): string
 {
     audit();
+    discardOnPurpose();
     new Warmup()->run();
 
     return describe(charge(10)) . ' ' . describe(chargeTwice(-1)) . ' ' . (charge(5)->isOk() ? 'yes' : 'no');

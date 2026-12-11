@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use ocean_analyzer::{Analyzer, Project, Tool};
+use ocean_analyzer::{Analyzer, Project, Range, Tool};
 
 const KINDS: [&str; 3] = ["expect", "gap", "false-positive"];
 
@@ -55,26 +55,59 @@ fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
 
-/// The kind, codes and reason of the annotation on `line`, if any: the
-/// first `//` followed by `expect:`, `gap:` or `false-positive:`, so a
-/// `//` earlier on the line (a URL) does not hide it.
-fn annotation(line: &str) -> Option<(&str, Vec<&str>, Option<&str>)> {
-    let (kind, rest) = line.match_indices("//").find_map(|(at, _)| {
-        let comment = line[at + 2..].trim_start();
-        KINDS
-            .into_iter()
-            .find_map(|kind| Some((kind, comment.strip_prefix(kind)?.strip_prefix(':')?)))
-    })?;
-    let (codes, reason) = match rest.split_once('(') {
-        Some((codes, reason)) => (codes, reason.trim_end().strip_suffix(')')),
-        None => (rest, None),
-    };
-    let codes = codes
-        .split(',')
-        .map(str::trim)
-        .filter(|code| !code.is_empty())
+/// The rules' fixtures, relative to the repository.
+const RULES: &str = "crates/ocean-analyzer/tests/fixtures/rules";
+
+/// The repository root. The rules' fixtures are checked from there, so
+/// `src/` (Ocean\Result, Ocean\Lint\Allow) provides the framework's
+/// declarations, as `vendor/` will in an application.
+fn repository() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("the crate is in crates/ of the repository")
+}
+
+/// One annotation: its kind, codes and reason.
+type Annotation<'a> = (&'a str, Vec<&'a str>, Option<&'a str>);
+
+/// The annotations on `line`: each `//` followed by `expect:`, `gap:` or
+/// `false-positive:`, up to the next one, so a line can carry an `expect`
+/// for one tool and a `gap` for another, and a `//` that starts none (a
+/// URL) is not one.
+fn annotations_on(line: &str) -> Vec<Annotation<'_>> {
+    let markers: Vec<(usize, &str, usize)> = line
+        .match_indices("//")
+        .filter_map(|(at, _)| {
+            let after = &line[at + 2..];
+            let comment = after.trim_start();
+            let kind = KINDS.into_iter().find(|kind| {
+                comment
+                    .strip_prefix(kind)
+                    .is_some_and(|rest| rest.starts_with(':'))
+            })?;
+            let codes = at + 2 + (after.len() - comment.len()) + kind.len() + 1;
+            Some((at, kind, codes))
+        })
         .collect();
-    Some((kind, codes, reason))
+    markers
+        .iter()
+        .enumerate()
+        .map(|(index, &(_, kind, start))| {
+            let end = markers.get(index + 1).map_or(line.len(), |next| next.0);
+            let text = &line[start..end];
+            let (codes, reason) = match text.split_once('(') {
+                Some((codes, reason)) => (codes, reason.trim_end().strip_suffix(')')),
+                None => (text, None),
+            };
+            let codes = codes
+                .split(',')
+                .map(str::trim)
+                .filter(|code| !code.is_empty())
+                .collect();
+            (kind, codes, reason)
+        })
+        .collect()
 }
 
 /// The annotations of `files` (relative to `workspace`), by location.
@@ -88,27 +121,26 @@ fn annotations(
             .map_err(|error| format!("{file}: {error}"))?;
         let mut checks = false;
         for (index, line) in text.lines().enumerate() {
-            let Some((kind, codes, reason)) = annotation(line) else {
-                continue;
-            };
             let at = u32::try_from(index + 1).map_err(|_| format!("{file}: too many lines"))?;
-            if codes.is_empty() {
-                return Err(format!("{file}:{at}: `// {kind}:` without codes"));
-            }
-            if kind != "expect" && reason.is_none() {
-                return Err(format!("{file}:{at}: `// {kind}:` needs a (reason)"));
-            }
-            checks |= kind != "false-positive";
-            let line = found.entry((file.clone(), at)).or_default();
-            for code in codes {
-                let reason = reason.unwrap_or_default().to_owned();
-                match kind {
-                    "expect" => *line.expect.entry(code.to_owned()).or_default() += 1,
-                    "gap" => {
-                        line.gap.insert(code.to_owned(), reason);
-                    }
-                    _ => {
-                        line.false_positive.insert(code.to_owned(), reason);
+            for (kind, codes, reason) in annotations_on(line) {
+                if codes.is_empty() {
+                    return Err(format!("{file}:{at}: `// {kind}:` without codes"));
+                }
+                if kind != "expect" && reason.is_none() {
+                    return Err(format!("{file}:{at}: `// {kind}:` needs a (reason)"));
+                }
+                checks |= kind != "false-positive";
+                let line = found.entry((file.clone(), at)).or_default();
+                for code in codes {
+                    let reason = reason.unwrap_or_default().to_owned();
+                    match kind {
+                        "expect" => *line.expect.entry(code.to_owned()).or_default() += 1,
+                        "gap" => {
+                            line.gap.insert(code.to_owned(), reason);
+                        }
+                        _ => {
+                            line.false_positive.insert(code.to_owned(), reason);
+                        }
                     }
                 }
             }
@@ -260,7 +292,7 @@ fn verify(analyzer: &Analyzer, workspace: &Path, directory: &str, includes: &[&s
         for diagnostic in diagnostics {
             let code = diagnostic.code.unwrap_or_else(|| "?".to_owned());
             let entry = reported
-                .entry((diagnostic.file, diagnostic.line))
+                .entry((diagnostic.file, diagnostic.range.line))
                 .or_default()
                 .entry(code)
                 .or_insert((0, format!("{tool:?}: {}", diagnostic.message)));
@@ -313,13 +345,14 @@ fn mago_reports_exactly_what_the_php85_fixtures_annotate() {
     let analyzer = Analyzer::new(None).expect("the analysis threads start");
     let totals = verify(&analyzer, &fixtures(), "php85", &[]);
 
-    // The corpus as ADR-0008 records it (29 issues from Mago), plus the
-    // backtick's `blocking-call`, so a change to it is deliberate.
+    // The corpus as ADR-0008 records it (29 issues from Mago), plus what
+    // Ocean's rules find in it (the backtick's `blocking-call`, two
+    // `static-state` writes), so a change to it is deliberate.
     assert_eq!(
         totals,
         Totals {
             files: 25,
-            expected: 30,
+            expected: 32,
             gaps: 3,
             false_positives: 4
         }
@@ -328,26 +361,14 @@ fn mago_reports_exactly_what_the_php85_fixtures_annotate() {
 
 #[test]
 fn oceans_rules_report_exactly_what_their_fixtures_annotate() {
-    // From the repository root, so `src/` (Ocean\Result, Ocean\Lint\Allow)
-    // provides the framework's declarations, as `vendor/` will in an app.
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let root = manifest
-        .parent()
-        .and_then(Path::parent)
-        .expect("the crate is in crates/ of the repository");
     let analyzer = Analyzer::new(None).expect("the analysis threads start");
-    let totals = verify(
-        &analyzer,
-        root,
-        "crates/ocean-analyzer/tests/fixtures/rules",
-        &["src"],
-    );
+    let totals = verify(&analyzer, repository(), RULES, &["src"]);
 
     assert_eq!(
         totals,
         Totals {
             files: 6,
-            expected: 59,
+            expected: 91,
             gaps: 2,
             false_positives: 0
         }
@@ -355,39 +376,99 @@ fn oceans_rules_report_exactly_what_their_fixtures_annotate() {
 }
 
 #[test]
+fn a_finding_carries_its_range_labels_and_help() {
+    let analyzer = Analyzer::new(None).expect("the analysis threads start");
+    let project = Project {
+        paths: vec![format!("{RULES}/unused_result.bad.php")],
+        includes: vec!["src".to_owned()],
+    };
+    let diagnostics = analyzer
+        .check(repository(), &project, Tool::Analyze)
+        .expect("the check runs");
+    // `    charge(10); // expect: unused-result`, the first one.
+    let discarded = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code.as_deref() == Some("unused-result"))
+        .expect("an unused-result");
+
+    assert_eq!(discarded.file, format!("{RULES}/unused_result.bad.php"));
+    assert_eq!(
+        discarded.range,
+        Range {
+            line: 44,
+            column: 5,
+            end_line: 44,
+            end_column: 16
+        }
+    );
+    let label = &discarded.labels[0];
+    assert!(label.primary);
+    assert_eq!(
+        (label.file.as_str(), label.range),
+        (discarded.file.as_str(), discarded.range)
+    );
+    assert!(
+        label.message.as_deref().is_some_and(|message| {
+            message.starts_with("This `Ocean\\Result<") && message.ends_with("` is never used.")
+        }),
+        "{:?}",
+        label.message
+    );
+    assert_eq!(
+        discarded.help.as_deref(),
+        Some(
+            "Handle the result (`match`, return it, or pass it on), or add #[Allow('unused-result', reason: '...')] to the function or its class (a closure needs its own)."
+        )
+    );
+}
+
+#[test]
 fn annotations_parse_as_written() {
     assert_eq!(
-        annotation("    return match ($e) { // expect: match-not-exhaustive"),
-        Some(("expect", vec!["match-not-exhaustive"], None))
+        annotations_on("    return match ($e) { // expect: match-not-exhaustive"),
+        [("expect", vec!["match-not-exhaustive"], None)]
     );
     assert_eq!(
-        annotation("$x = 1; // expect: a, a"),
-        Some(("expect", vec!["a", "a"], None))
+        annotations_on("$x = 1; // expect: a, a"),
+        [("expect", vec!["a", "a"], None)]
     );
     assert_eq!(
-        annotation("// gap: clone-with (not checked against properties)"),
-        Some((
+        annotations_on("// gap: clone-with (not checked against properties)"),
+        [(
             "gap",
             vec!["clone-with"],
             Some("not checked against properties")
-        ))
+        )]
     );
     assert_eq!(
-        annotation("f(); // false-positive: a, b (reason (nested))"),
-        Some(("false-positive", vec!["a", "b"], Some("reason (nested)")))
+        annotations_on("f(); // false-positive: a, b (reason (nested))"),
+        [("false-positive", vec!["a", "b"], Some("reason (nested)"))]
     );
     // A `//` earlier on the line, in a URL, does not hide the annotation.
     assert_eq!(
-        annotation("$u = 'https://example.com/'; // expect: invalid-argument"),
-        Some(("expect", vec!["invalid-argument"], None))
+        annotations_on("$u = 'https://example.com/'; // expect: invalid-argument"),
+        [("expect", vec!["invalid-argument"], None)]
+    );
+    // Two on one line: an issue of one tool, a known gap of another.
+    assert_eq!(
+        annotations_on(
+            "C::$n = 0; // expect: static-state // gap: invalid-property-write (not enforced)"
+        ),
+        [
+            ("expect", vec!["static-state"], None),
+            ("gap", vec!["invalid-property-write"], Some("not enforced"))
+        ]
     );
     // Without codes: parsed, then refused by `annotations`.
     assert_eq!(
-        annotation("f(); // expect:"),
-        Some(("expect", vec![], None))
+        annotations_on("f(); // expect:"),
+        [("expect", vec![], None)]
     );
-    assert_eq!(annotation("// a comment"), None);
-    assert_eq!(annotation("$a = 'no comment';"), None);
+    assert_eq!(annotations_on("// a comment"), Vec::<Annotation>::new());
+    assert_eq!(
+        annotations_on("$a = 'no comment';"),
+        Vec::<Annotation>::new()
+    );
 }
 
 #[test]

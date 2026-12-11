@@ -7,7 +7,7 @@
 //! function. `(void)` does not count as using the value: discarding a
 //! `Result` on purpose takes `#[Allow('unused-result', reason: '...')]`.
 
-use mago_analyzer::plugin::{HookContext, HookResult, Provider, ProviderMeta, StatementHook};
+use mago_analyzer::plugin::HookContext;
 use mago_codex::metadata::CodebaseMetadata;
 use mago_codex::ttype::TType;
 use mago_codex::ttype::atomic::TAtomic;
@@ -17,77 +17,48 @@ use mago_reporting::{Annotation, Issue};
 use mago_span::HasSpan;
 use mago_syntax::cst::{Expression, Statement, UnaryPrefix, UnaryPrefixOperator};
 
-use super::{Findings, is_allowed};
+use super::{Findings, allow_help};
 use crate::Lint;
 
 /// The class whose values must be used.
 const RESULT_CLASS: &str = "Ocean\\Result";
 
-static META: ProviderMeta = ProviderMeta::new(
-    "ocean-unused-result",
-    "Unused Result",
-    "Reports a discarded value of type Ocean\\Result",
-);
-
-#[derive(Debug)]
-pub struct UnusedResult {
-    findings: Findings,
-}
-
-impl UnusedResult {
-    pub const fn new(findings: Findings) -> Self {
-        Self { findings }
+/// Reports `statement` when it discards a `Result`.
+pub fn statement(statement: &Statement<'_>, context: &HookContext<'_, '_>, findings: &Findings) {
+    let Statement::Expression(statement) = statement else {
+        return;
+    };
+    let (expression, void_cast) = match unparenthesized(statement.expression) {
+        // The value is stored, so it is used.
+        Expression::Assignment(_) => return,
+        Expression::UnaryPrefix(UnaryPrefix {
+            operator: UnaryPrefixOperator::VoidCast(..),
+            operand,
+        }) => (unparenthesized(operand), true),
+        expression => (expression, false),
+    };
+    let Some(inferred) = context.get_expression_type(expression) else {
+        return;
+    };
+    if !holds_result(inferred, context.codebase()) {
+        return;
     }
-}
 
-impl Provider for UnusedResult {
-    fn meta() -> &'static ProviderMeta {
-        &META
-    }
-}
-
-impl StatementHook for UnusedResult {
-    fn after_statement(
-        &self,
-        statement: &Statement<'_>,
-        context: &mut HookContext<'_, '_>,
-    ) -> HookResult<()> {
-        let Statement::Expression(statement) = statement else {
-            return Ok(());
-        };
-        let (expression, void_cast) = match unparenthesized(statement.expression) {
-            // The value is stored, so it is used.
-            Expression::Assignment(_) => return Ok(()),
-            Expression::UnaryPrefix(UnaryPrefix {
-                operator: UnaryPrefixOperator::VoidCast(..),
-                operand,
-            }) => (unparenthesized(operand), true),
-            expression => (expression, false),
-        };
-        let Some(inferred) = context.get_expression_type(expression) else {
-            return Ok(());
-        };
-        if !holds_result(inferred, context.codebase())
-            || is_allowed(context.scope(), Lint::UnusedResult)
-        {
-            return Ok(());
-        }
-
-        let issue = Issue::error("A `Result` is discarded, so its error is ignored.")
-            .with_code(Lint::UnusedResult.code())
+    let handle = if void_cast {
+        "`(void)` does not make discarding a `Result` explicit enough: handle the error,"
+    } else {
+        "Handle the result (`match`, return it, or pass it on),"
+    };
+    findings.push(
+        context.scope(),
+        Lint::UnusedResult,
+        Issue::error("A `Result` is discarded, so its error is ignored.")
             .with_annotation(
                 Annotation::primary(statement.span())
                     .with_message(format!("This `{}` is never used.", inferred.get_id())),
             )
-            .with_help(if void_cast {
-                "`(void)` does not make discarding a `Result` explicit enough; handle the error, or add #[Allow('unused-result', reason: '...')] to the function."
-            } else {
-                "Handle the result (`match`, return it, or pass it on), or add #[Allow('unused-result', reason: '...')] to the function."
-            });
-        self.findings.push(issue);
-
-        Ok(())
-    }
+            .with_help(format!("{handle} {}", allow_help(Lint::UnusedResult))),
+    );
 }
 
 fn unparenthesized<'a, 'arena>(mut expression: &'a Expression<'arena>) -> &'a Expression<'arena> {

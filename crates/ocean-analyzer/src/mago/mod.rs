@@ -7,6 +7,7 @@
 //! CLI reports, issue for issue, on the fixture corpus and on 7,685 files
 //! of Laravel and Symfony.
 
+use std::borrow::Cow;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
@@ -19,8 +20,9 @@ use mago_orchestrator::{Orchestrator, OrchestratorConfiguration};
 use mago_php_version::PHPVersion;
 use mago_prelude::Prelude;
 use mago_reporting::{AnnotationKind, Issue, Level};
+use mago_span::Span;
 
-use crate::{CheckError, Diagnostic, Project, Severity, Tool};
+use crate::{CheckError, Diagnostic, Label, Project, Range, Severity, Tool};
 
 mod rules;
 
@@ -117,9 +119,12 @@ fn check(workspace: &Path, project: &Project, tool: Tool) -> Result<Vec<Diagnost
             .map_err(|error| CheckError::Run(error.to_string()))?
             .into_iter()
             .collect();
+            // Mago's `#[\NoDiscard]` report goes where `unused-result`
+            // speaks for the statement, whether that finding is then
+            // allowed or not.
             let ocean = findings.take();
             issues.retain(|issue| !rules::repeats(issue, &ocean));
-            issues.extend(ocean);
+            issues.extend(rules::resolve(ocean, &database.read_only()));
             (database, issues)
         }
         Tool::Lint => {
@@ -141,7 +146,7 @@ fn check(workspace: &Path, project: &Project, tool: Tool) -> Result<Vec<Diagnost
         .map(|issue| diagnostic(&files, tool, issue))
         .collect();
     diagnostics.sort_by(|a, b| {
-        (&a.file, a.line, &a.code, &a.message).cmp(&(&b.file, b.line, &b.code, &b.message))
+        (&a.file, a.range, &a.code, &a.message).cmp(&(&b.file, b.range, &b.code, &b.message))
     });
     Ok(diagnostics)
 }
@@ -187,21 +192,27 @@ fn configuration(project: &Project) -> OrchestratorConfiguration<'static> {
     }
 }
 
-/// `issue` located by its primary annotation (or its first, when none is
-/// primary), with the file's name and 1-based line.
+/// `issue` with its labels, the primary one first, located by file name,
+/// lines and columns. The diagnostic's own place is its primary label's
+/// (or its first label's, when none is primary).
 fn diagnostic(files: &impl DatabaseReader, tool: Tool, issue: Issue) -> Diagnostic {
-    let span = issue
-        .annotations
-        .iter()
-        .find(|annotation| annotation.kind == AnnotationKind::Primary)
-        .or_else(|| issue.annotations.first())
-        .map(|annotation| annotation.span);
-    let (file, line) = span
-        .and_then(|span| {
-            let file = files.get(&span.file_id).ok()?;
-            let name = String::from_utf8_lossy(&file.name).replace('\\', "/");
-            Some((name, file.line_number(span.start.offset) + 1))
+    let mut annotations = issue.annotations;
+    annotations.sort_by_key(|annotation| annotation.kind != AnnotationKind::Primary);
+    let labels: Vec<Label> = annotations
+        .into_iter()
+        .filter_map(|annotation| {
+            let (file, range) = locate(files, annotation.span)?;
+            Some(Label {
+                primary: annotation.kind == AnnotationKind::Primary,
+                file,
+                range,
+                message: annotation.message.map(Cow::into_owned),
+            })
         })
+        .collect();
+    let (file, range) = labels
+        .first()
+        .map(|label| (label.file.clone(), label.range))
         .unwrap_or_default();
     Diagnostic {
         tool,
@@ -214,6 +225,79 @@ fn diagnostic(files: &impl DatabaseReader, tool: Tool, issue: Issue) -> Diagnost
         code: issue.code,
         message: issue.message.into_owned(),
         file,
-        line,
+        range,
+        labels,
+        help: issue.help.map(Cow::into_owned),
+        notes: issue.notes.into_iter().map(Cow::into_owned).collect(),
+    }
+}
+
+/// The file name (with `/`) and the range of `span`.
+fn locate(files: &impl DatabaseReader, span: Span) -> Option<(String, Range)> {
+    let file = files.get(&span.file_id).ok()?;
+    let position = |offset: u32| {
+        let line = file.line_number(offset);
+        let start = file.get_line_start_offset(line).unwrap_or(offset) as usize;
+        let before = file
+            .contents
+            .get(start..offset as usize)
+            .unwrap_or_default();
+        // Characters, not bytes: count every byte that starts one.
+        let characters = before.iter().filter(|&&byte| byte & 0xC0 != 0x80).count();
+        (
+            line + 1,
+            u32::try_from(characters)
+                .unwrap_or(u32::MAX)
+                .saturating_add(1),
+        )
+    };
+    let (line, column) = position(span.start.offset);
+    let (end_line, end_column) = position(span.end.offset);
+    Some((
+        String::from_utf8_lossy(&file.name).replace('\\', "/"),
+        Range {
+            line,
+            column,
+            end_line,
+            end_column,
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use mago_database::ReadDatabase;
+    use mago_database::file::File;
+    use mago_span::{Position, Span};
+
+    use super::locate;
+    use crate::Range;
+
+    #[test]
+    fn columns_count_characters_and_ranges_end_after_the_span() {
+        let file = File::ephemeral(
+            Cow::Borrowed(b"app\\a.php"),
+            Cow::Borrowed("<?php\n$é = 'ü'; f();\n".as_bytes()),
+        );
+        let id = file.id;
+        let database = ReadDatabase::single(file);
+        // `f()` starts after `$é = 'ü'; `: 10 characters, 12 bytes.
+        let start = u32::try_from("<?php\n$é = 'ü'; ".len()).expect("small");
+        let span = Span::new(id, Position::new(start), Position::new(start + 3));
+
+        assert_eq!(
+            locate(&database, span),
+            Some((
+                "app/a.php".to_owned(),
+                Range {
+                    line: 2,
+                    column: 11,
+                    end_line: 2,
+                    end_column: 14
+                }
+            ))
+        );
     }
 }

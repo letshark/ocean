@@ -71,16 +71,47 @@ function otherLint(): void
     charge(1); // expect: unused-result
 }
 
+/**
+ * An allowance Mago refuses allows nothing.
+ */
 #[Allow('unused-result')] // expect: too-few-arguments
 function noReason(): void
 {
-    charge(1);
+    charge(1); // expect: unused-result
 }
 
 #[Allow('unused-result', reason: '')] // expect: invalid-argument
 function emptyReason(): void
 {
-    charge(1);
+    charge(1); // expect: unused-result
+}
+
+const LINT = 'unused-result';
+
+/**
+ * Nor does one whose lint is a constant: Mago accepts the type, Ocean
+ * refuses the form.
+ */
+#[Allow(LINT, reason: 'the name comes from a constant')] // expect: invalid-allow
+function constantLint(): void
+{
+    charge(1); // expect: unused-result
+}
+
+/**
+ * The allowance speaks for Result values only: a #[\NoDiscard] function of
+ * another type is still Mago's to report.
+ */
+#[\NoDiscard]
+function tally(): int
+{
+    return 1;
+}
+
+#[Allow('unused-result', reason: 'only Result values are allowed to be discarded here')]
+function otherNoDiscard(): void
+{
+    tally(); // expect: unused-function-call
 }
 
 #[Allow('unused-reslt', reason: 'typo in the lint name')] // expect: invalid-argument
@@ -123,5 +154,21 @@ final readonly class Scoped
             charge(3);
         };
         $allowed();
+    }
+}
+
+/**
+ * A class's allowance covers its methods' bodies, not closures inside them.
+ */
+#[Allow('unused-result', reason: 'the class discards on purpose')]
+final readonly class ClassScoped
+{
+    public function run(): \Closure
+    {
+        charge(1);
+
+        return static function (): void {
+            charge(2); // expect: unused-result
+        };
     }
 }

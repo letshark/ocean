@@ -12,7 +12,7 @@ final class Counter
 
     public function __construct()
     {
-        self::$instances++;
+        self::$instances++; // expect: static-state
     }
 
     public function increment(): void

@@ -11,17 +11,20 @@
 //!   call it resolves to one of them, whether written `sleep()`,
 //!   `\sleep()`, through `use function` or through a variable holding the
 //!   name; a user function called `sleep` in a namespace is not matched;
-//! - a method provider for the listed methods (PDO, mysqli), which Mago
-//!   calls with the declaring class, so subclasses are covered;
-//! - an expression hook for `new PDO(...)` / `new mysqli(...)` (they
-//!   connect), for first-class callables such as `sleep(...)`, which would
-//!   block wherever they end up being called, and for the backtick
+//! - a method provider for the listed methods (PDO, mysqli, `SoapClient`),
+//!   which Mago calls with the declaring class, so subclasses are covered,
+//!   static ones (`PDO::connect()`) too;
+//! - the expression hook ([`expression`]) for instantiations of a
+//!   connecting class, named or anonymous (`new PDO(...)`,
+//!   `new class(...) extends PDO {}`), of a file class on a URL
+//!   (`new SplFileObject('https://...')`), for first-class callables made
+//!   from a blocking function or method (`sleep(...)`, `$pdo->query(...)`),
+//!   which block wherever they end up being called, and for the backtick
 //!   operator.
 
 use mago_analyzer::plugin::{
-    ExpressionHook, FunctionReturnTypeProvider, FunctionTarget, HookContext, HookResult,
-    InvocationInfo, MethodReturnTypeProvider, MethodTarget, Provider, ProviderContext,
-    ProviderMeta,
+    FunctionReturnTypeProvider, FunctionTarget, HookContext, InvocationInfo,
+    MethodReturnTypeProvider, MethodTarget, Provider, ProviderContext, ProviderMeta,
 };
 use mago_codex::context::ScopeContext;
 use mago_codex::identifier::function_like::FunctionLikeIdentifier;
@@ -32,12 +35,13 @@ use mago_codex::ttype::atomic::object::TObject;
 use mago_codex::ttype::union::TUnion;
 use mago_reporting::{Annotation, Issue};
 use mago_span::{HasSpan, Span};
-use mago_syntax::cst::{CompositeString, Expression, PartialApplication};
+use mago_syntax::cst::{Argument, CompositeString, Expression, Instantiation, PartialApplication};
 
-use super::{Findings, is_allowed};
+use super::{Findings, allow_help};
 use crate::Lint;
 use crate::blocking::{
-    CONNECTING_CLASSES, FUNCTIONS, METHODS, Wait, When, function, is_network_url,
+    CONNECTING_CLASSES, FUNCTIONS, METHODS, OPENING_CLASSES, Wait, When, function, is_network_url,
+    method_of,
 };
 
 /// The names of [`FUNCTIONS`], in the form Mago's function provider takes.
@@ -72,6 +76,26 @@ static META: ProviderMeta = ProviderMeta::new(
     "Reports calls that block the worker's thread",
 );
 
+fn report(findings: &Findings, scope: &ScopeContext<'_>, span: Span, what: &str, wait: Wait) {
+    findings.push(
+        scope,
+        Lint::BlockingCall,
+        Issue::error(format!(
+            "`{what}` blocks the worker's thread: it {}.",
+            wait.describe()
+        ))
+        .with_annotation(
+            Annotation::primary(span)
+                .with_message("Every request waiting for this worker waits while this runs."),
+        )
+        .with_help(format!(
+            "Move the work out of the request, {}",
+            allow_help(Lint::BlockingCall)
+        )),
+    );
+}
+
+/// The function and method providers.
 #[derive(Debug)]
 pub struct BlockingCall {
     findings: Findings,
@@ -80,26 +104,6 @@ pub struct BlockingCall {
 impl BlockingCall {
     pub const fn new(findings: Findings) -> Self {
         Self { findings }
-    }
-
-    fn report(&self, scope: &ScopeContext<'_>, span: Span, what: &str, wait: Wait) {
-        if is_allowed(scope, Lint::BlockingCall) {
-            return;
-        }
-        self.findings.push(
-            Issue::error(format!(
-                "`{what}` blocks the worker's thread: it {}.",
-                wait.describe()
-            ))
-            .with_code(Lint::BlockingCall.code())
-            .with_annotation(
-                Annotation::primary(span)
-                    .with_message("Every request waiting for this worker waits while this runs."),
-            )
-            .with_help(
-                "Move the work out of the request, or add #[Allow('blocking-call', reason: '...')] to the function.",
-            ),
-        );
     }
 }
 
@@ -132,7 +136,8 @@ impl FunctionReturnTypeProvider for BlockingCall {
             }),
         };
         if blocks {
-            self.report(
+            report(
+                &self.findings,
                 context.scope(),
                 invocation.span(),
                 &format!("{name}()"),
@@ -157,101 +162,161 @@ impl MethodReturnTypeProvider for BlockingCall {
         method_name: &[u8],
         invocation: &InvocationInfo<'_, '_, '_>,
     ) -> Option<TUnion> {
-        // Mago passes lowercase names; report them as declared.
         let codebase = context.codebase();
-        let class = codebase
-            .get_class_like(class_name)
-            .map_or(class_name, |class| class.original_name.as_bytes());
-        let method = codebase
-            .get_method(class_name, method_name)
-            .map_or(method_name, |method| method.original_name.as_bytes());
-        let what = format!(
-            "{}::{}()",
-            String::from_utf8_lossy(class),
-            String::from_utf8_lossy(method)
+        let entry = method_of(class_name, method_name, |class, parent| {
+            codebase.is_instance_of(class, parent)
+        })?;
+        report(
+            &self.findings,
+            context.scope(),
+            invocation.span(),
+            &method_name_of(codebase, class_name, method_name),
+            entry.wait,
         );
-        self.report(context.scope(), invocation.span(), &what, Wait::Database);
 
         None
     }
 }
 
-impl ExpressionHook for BlockingCall {
-    fn after_expression(
-        &self,
-        expression: &Expression<'_>,
-        context: &mut HookContext<'_, '_>,
-    ) -> HookResult<()> {
-        // Match the kind first: the hook runs for every expression.
-        let found = match expression {
-            Expression::Instantiation(_) => context
-                .get_expression_type(expression)
-                .and_then(|instance| connecting_class(instance, context.codebase()))
-                .map(|(class, connecting)| {
-                    let what = if class.eq_ignore_ascii_case(connecting) {
-                        format!("new {class}()")
-                    } else {
-                        format!("new {class}() (a {connecting})")
-                    };
-                    (what, Wait::Database)
-                }),
-            Expression::PartialApplication(PartialApplication::Function(_)) => context
-                .get_expression_type(expression)
-                .and_then(blocking_function_source)
-                .map(|(function, wait)| (format!("{function}(...)"), wait)),
-            Expression::CompositeString(CompositeString::ShellExecute(_)) => {
-                Some(("`...` (backtick operator)".to_owned(), Wait::Process))
-            }
-            _ => None,
-        };
-        if let Some((what, wait)) = found {
-            self.report(context.scope(), expression.span(), &what, wait);
+/// Reports an instantiation that connects or opens a URL, a first-class
+/// callable made from a blocking function or method, and the backtick
+/// operator.
+pub fn expression(expression: &Expression<'_>, context: &HookContext<'_, '_>, findings: &Findings) {
+    // Match the kind first: this runs for every expression.
+    let found = match expression {
+        Expression::Instantiation(instantiation) => context
+            .get_expression_type(expression)
+            .and_then(|instance| instantiates(instance, Some(instantiation), context)),
+        Expression::AnonymousClass(_) => context
+            .get_expression_type(expression)
+            .and_then(|instance| instantiates(instance, None, context)),
+        Expression::PartialApplication(
+            PartialApplication::Function(_)
+            | PartialApplication::Method(_)
+            | PartialApplication::StaticMethod(_),
+        ) => context
+            .get_expression_type(expression)
+            .and_then(|callable| blocking_source(callable, context.codebase())),
+        Expression::CompositeString(CompositeString::ShellExecute(_)) => {
+            Some(("`...` (backtick operator)".to_owned(), Wait::Process))
         }
-
-        Ok(())
+        _ => None,
+    };
+    if let Some((what, wait)) = found {
+        report(findings, context.scope(), expression.span(), &what, wait);
     }
 }
 
-/// The class of `instance` as declared, and the connecting class it is or
-/// extends.
-fn connecting_class(
+/// What a `new` of `instance` blocks on, if anything: a connecting class
+/// or a subclass (named or anonymous), or a file class given a literal
+/// URL.
+fn instantiates(
     instance: &TUnion,
-    codebase: &CodebaseMetadata,
-) -> Option<(String, &'static str)> {
+    instantiation: Option<&Instantiation<'_>>,
+    context: &HookContext<'_, '_>,
+) -> Option<(String, Wait)> {
+    let codebase = context.codebase();
     instance.types.iter().find_map(|atomic| {
         let TAtomic::Object(TObject::Named(named)) = atomic else {
             return None;
         };
         let name = named.name.as_bytes();
-        let connecting = CONNECTING_CLASSES
-            .iter()
-            .copied()
-            .find(|class| codebase.is_instance_of(name, class.as_bytes()))?;
         let declared = codebase
             .get_class_like(name)
             .map_or(name, |class| class.original_name.as_bytes());
-
-        Some((String::from_utf8_lossy(declared).into_owned(), connecting))
+        let declared = String::from_utf8_lossy(declared);
+        let shown = if instantiation.is_none() || declared.contains("@anonymous") {
+            "new class".to_owned()
+        } else {
+            format!("new {declared}()")
+        };
+        if let Some((class, wait)) = CONNECTING_CLASSES
+            .iter()
+            .copied()
+            .find(|(class, _)| codebase.is_instance_of(name, class.as_bytes()))
+        {
+            let what = if declared.eq_ignore_ascii_case(class) {
+                shown
+            } else {
+                format!("{shown} (a {class})")
+            };
+            return Some((what, wait));
+        }
+        let arguments = OPENING_CLASSES
+            .iter()
+            .find(|(class, _)| codebase.is_instance_of(name, class.as_bytes()))
+            .map(|(_, arguments)| *arguments)?;
+        let instantiation = instantiation?;
+        let on_url = arguments.iter().any(|(position, argument)| {
+            constructor_argument(instantiation, *position, argument)
+                .and_then(|argument| context.get_expression_type(argument))
+                .and_then(TUnion::get_single_literal_string_value)
+                .is_some_and(is_network_url)
+        });
+        on_url.then_some((shown, Wait::Network))
     })
 }
 
-/// The always-blocking function a first-class callable was made from, if
-/// any. A URL-dependent one is left out: its argument is not known yet.
-fn blocking_function_source(callable: &TUnion) -> Option<(String, Wait)> {
+/// The constructor argument at `position`, or named `name`.
+fn constructor_argument<'a, 'arena>(
+    instantiation: &'a Instantiation<'arena>,
+    position: usize,
+    name: &str,
+) -> Option<&'a Expression<'arena>> {
+    let arguments = &instantiation.argument_list.as_ref()?.arguments;
+    arguments
+        .iter()
+        .find_map(|argument| match argument {
+            Argument::Named(named) if named.name.value == name.as_bytes() => Some(named.value),
+            _ => None,
+        })
+        .or_else(|| match arguments.iter().nth(position)? {
+            Argument::Positional(positional) => Some(positional.value),
+            Argument::Named(_) => None,
+        })
+}
+
+/// The always-blocking function or the blocking method a first-class
+/// callable was made from, if any. A URL-dependent function is left out:
+/// its argument is not known yet.
+fn blocking_source(callable: &TUnion, codebase: &CodebaseMetadata) -> Option<(String, Wait)> {
     callable.types.iter().find_map(|atomic| {
         let source = match atomic {
             TAtomic::Callable(TCallable::Alias(identifier)) => identifier,
             TAtomic::Callable(TCallable::Signature(signature)) => signature.source.as_ref()?,
             _ => return None,
         };
-        let FunctionLikeIdentifier::Function(name) = source else {
-            return None;
-        };
-        let entry = function(name.as_bytes()).filter(|entry| entry.when == When::Always)?;
-
-        Some((
-            String::from_utf8_lossy(name.as_bytes()).into_owned(),
-            entry.wait,
-        ))
+        match source {
+            FunctionLikeIdentifier::Function(name) => {
+                let entry = function(name.as_bytes()).filter(|entry| entry.when == When::Always)?;
+                Some((
+                    format!("{}(...)", String::from_utf8_lossy(name.as_bytes())),
+                    entry.wait,
+                ))
+            }
+            FunctionLikeIdentifier::Method(class, method) => {
+                let entry = method_of(class.as_bytes(), method.as_bytes(), |class, parent| {
+                    codebase.is_instance_of(class, parent)
+                })?;
+                let shown = method_name_of(codebase, class.as_bytes(), method.as_bytes());
+                Some((format!("{}(...)", shown.trim_end_matches("()")), entry.wait))
+            }
+            FunctionLikeIdentifier::Closure(..) => None,
+        }
     })
+}
+
+/// `Class::method()` as declared: Mago passes lowercase names.
+fn method_name_of(codebase: &CodebaseMetadata, class: &[u8], method: &[u8]) -> String {
+    let class_name = codebase
+        .get_class_like(class)
+        .map_or(class, |class| class.original_name.as_bytes());
+    let method_name = codebase
+        .get_method(class, method)
+        .map_or(method, |method| method.original_name.as_bytes());
+    format!(
+        "{}::{}()",
+        String::from_utf8_lossy(class_name),
+        String::from_utf8_lossy(method_name)
+    )
 }

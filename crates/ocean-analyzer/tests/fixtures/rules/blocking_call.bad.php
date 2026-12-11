@@ -77,6 +77,37 @@ function mysqliAndPgsql(\mysqli $mysqli, \PgSql\Connection $pg): void
     echo pg_query_params($pg, 'SELECT $1', [1]) === false ? 'failed' : 'done'; // expect: blocking-call
 }
 
+/**
+ * PHP 8.4's PDO::connect(), anonymous subclasses, method callables, and
+ * classes that connect or open a URL in their constructor.
+ *
+ * @return list<object>
+ */
+function connections(\mysqli $mysqli): array
+{
+    $pdo = \PDO::connect('pgsql:host=db'); // expect: blocking-call
+
+    return [
+        $pdo,
+        LegacyPdo::connect('pgsql:host=db'), // expect: blocking-call
+        new class ('pgsql:host=db') extends \PDO {}, // expect: blocking-call
+        new class ('db') extends \mysqli {}, // expect: blocking-call
+        $pdo->query(...), // expect: blocking-call
+        $mysqli->query(...), // expect: blocking-call
+        new \SoapClient('https://example.com/service?wsdl'), // expect: blocking-call
+        new \SplFileObject('https://example.com/data.csv'), // expect: blocking-call
+        new \SplFileObject('/tmp/data.csv'),
+    ];
+}
+
+function locksAndFiles(): void
+{
+    $lock = fopen('/tmp/app.lock', 'c');
+    echo $lock !== false && flock($lock, LOCK_EX) ? 'locked' : 'not locked'; // expect: blocking-call
+    echo ftp_connect('ftp.example.com') === false ? 'refused' : 'open'; // expect: blocking-call
+    echo simplexml_load_file('https://example.com/feed.xml') === false ? 'none' : 'feed'; // expect: blocking-call
+}
+
 function moreNetwork(): void
 {
     echo file_put_contents('https://example.com/upload', 'data'); // expect: blocking-call

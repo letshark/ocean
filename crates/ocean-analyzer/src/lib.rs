@@ -25,16 +25,17 @@ pub enum Lint {
     /// ignored.
     UnusedResult,
     /// A call blocks the worker's thread (sleep, network, database,
-    /// processes, mail).
+    /// processes, locks, mail).
     BlockingCall,
-    /// A `static` variable in a function keeps its value from one request
-    /// to the next.
-    StaticVariable,
+    /// State that outlives the request: a `static` variable, or a write
+    /// to a static property, in code that runs per request. `global` and
+    /// `$GLOBALS` are Mago's `no-global`, set by its lint level.
+    StaticState,
 }
 
 impl Lint {
     /// Every lint, in the order `#[Allow]` lists them.
-    pub const ALL: [Self; 3] = [Self::UnusedResult, Self::BlockingCall, Self::StaticVariable];
+    pub const ALL: [Self; 3] = [Self::UnusedResult, Self::BlockingCall, Self::StaticState];
 
     /// The code diagnostics carry and `#[Allow]` names.
     #[must_use]
@@ -42,7 +43,7 @@ impl Lint {
         match self {
             Self::UnusedResult => "unused-result",
             Self::BlockingCall => "blocking-call",
-            Self::StaticVariable => "static-variable",
+            Self::StaticState => "static-state",
         }
     }
 }
@@ -75,6 +76,29 @@ pub enum Severity {
     Error,
 }
 
+/// A stretch of source: from `line`:`column` to `end_line`:`end_column`
+/// (exclusive). Lines and columns are 1-based; a column counts characters
+/// (Unicode scalar values), not bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct Range {
+    pub line: u32,
+    pub column: u32,
+    pub end_line: u32,
+    pub end_column: u32,
+}
+
+/// A place a diagnostic points at, with what it says there: the primary
+/// label is the issue itself, secondary ones give context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Label {
+    pub primary: bool,
+    /// The file, relative to the workspace, with `/` between names.
+    pub file: String,
+    pub range: Range,
+    /// Such as "This `Ocean\Result<int, PayError>` is never used."
+    pub message: Option<String>,
+}
+
 /// One finding, located by its primary span.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
@@ -86,8 +110,14 @@ pub struct Diagnostic {
     /// The file, relative to the workspace, with `/` between names on
     /// every platform; empty when the issue has no location.
     pub file: String,
-    /// 1-based; 0 when the issue has no location.
-    pub line: u32,
+    /// Where the primary span starts and ends; all 0 when the issue has
+    /// no location.
+    pub range: Range,
+    /// Every annotated place, the primary one first.
+    pub labels: Vec<Label>,
+    /// What to do about it.
+    pub help: Option<String>,
+    pub notes: Vec<String>,
 }
 
 /// Why a check could not run at all (as opposed to finding issues).

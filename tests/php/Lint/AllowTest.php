@@ -28,12 +28,12 @@ final class AllowTest extends TestCase
 
     public function testItCarriesTheLintAndTheReason(): void
     {
-        $allowed = #[Allow('blocking-call', reason: 'boot only')] #[Allow('static-variable', reason: 'a per-worker cache')] static fn (): int => 1;
+        $allowed = #[Allow('blocking-call', reason: 'boot only')] #[Allow('static-state', reason: 'a per-worker cache')] static fn (): int => 1;
         $allowances = array_map(
             static fn (\ReflectionAttribute $attribute): array => [$attribute->newInstance()->lint, $attribute->newInstance()->reason],
             (new \ReflectionFunction($allowed))->getAttributes(Allow::class),
         );
 
-        self::assertSame([['blocking-call', 'boot only'], ['static-variable', 'a per-worker cache']], $allowances);
+        self::assertSame([['blocking-call', 'boot only'], ['static-state', 'a per-worker cache']], $allowances);
     }
 }

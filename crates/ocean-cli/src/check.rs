@@ -15,9 +15,9 @@
 //! path, the analysis itself).
 
 use std::num::NonZeroUsize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use ocean_analyzer::{Analyzer, Diagnostic, Project, Tool};
+use ocean_analyzer::{Analyzer, CheckError, Diagnostic, Project, Tool};
 
 use crate::config::Config;
 use crate::report::{self, Format, Reported};
@@ -97,40 +97,7 @@ pub fn run(options: &Options, root: &Path) -> Result<Vec<Reported>, Failure> {
     let levels = config
         .levels(options.profile.as_deref())
         .map_err(|error| Failure(error.to_string()))?;
-    for path in options.paths.iter().chain(&options.includes) {
-        if !root.join(path).exists() {
-            return Err(Failure(format!("no such path: {path}")));
-        }
-    }
-    // A path is either checked or read for declarations: Mago would let an
-    // include win and check nothing there.
-    for include in &options.includes {
-        if let Some(path) = options
-            .paths
-            .iter()
-            .find(|path| overlap(root, path, include))
-        {
-            return Err(Failure(format!(
-                "--include {include} overlaps the checked path {path}: a path is either checked or read for declarations"
-            )));
-        }
-    }
-    let mut includes = options.includes.clone();
-    if root.join("vendor").is_dir()
-        && !includes
-            .iter()
-            .any(|include| overlap(root, include, "vendor"))
-        && !options
-            .paths
-            .iter()
-            .any(|path| overlap(root, path, "vendor"))
-    {
-        includes.push("vendor".to_owned());
-    }
-    let project = Project {
-        paths: options.paths.clone(),
-        includes,
-    };
+    let project = project(root, &options.paths, &options.includes)?;
 
     let analyzer = Analyzer::new(options.threads).map_err(|error| Failure(error.to_string()))?;
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
@@ -151,28 +118,128 @@ pub fn run(options: &Options, root: &Path) -> Result<Vec<Reported>, Failure> {
     Ok(reported)
 }
 
-/// Whether `a` and `b` (relative to `root`) are the same path or one holds
-/// the other, compared after `.` and `..` are applied.
-fn overlap(root: &Path, a: &str, b: &str) -> bool {
-    let normal = |path: &str| {
-        let mut parts: Vec<std::path::Component<'_>> = Vec::new();
-        for component in Path::new(path).components() {
-            match component {
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir
-                    if parts
-                        .last()
-                        .is_some_and(|last| matches!(last, std::path::Component::Normal(_))) =>
-                {
-                    parts.pop();
-                }
-                other => parts.push(other),
-            }
+/// The project Mago reads: `paths` checked, `includes` and `vendor` read
+/// for declarations, every path relative to `root` and passed as it is on
+/// disk, so that no file is both checked and included.
+///
+/// A path is either checked or read for declarations: an include that is,
+/// holds or is inside a checked path is refused, however either is
+/// spelled, since Mago would let one win by how specific the spelling
+/// looks. `vendor` is read for declarations unless a checked path is
+/// inside it; a checked path that holds it, such as `.`, is checked
+/// around it.
+fn project(root: &Path, paths: &[String], includes: &[String]) -> Result<Project, Failure> {
+    /// Each of `paths` as written, and as it is on disk.
+    fn resolve_all<'a>(
+        root: &Path,
+        paths: &'a [String],
+    ) -> Result<Vec<(&'a str, PathBuf)>, Failure> {
+        paths
+            .iter()
+            .map(|path| Ok((path.as_str(), resolve(&root.join(path), path)?)))
+            .collect()
+    }
+    let (paths, includes) = (resolve_all(root, paths)?, resolve_all(root, includes)?);
+    for (name, include) in &includes {
+        if let Some((path, _)) = paths.iter().find(|(_, path)| overlap(path, include)) {
+            return Err(Failure(format!(
+                "--include {name} overlaps the checked path {path}: a path is either checked or read for declarations"
+            )));
         }
-        root.join(parts.iter().collect::<std::path::PathBuf>())
+    }
+    let mut checked: Vec<PathBuf> = paths.into_iter().map(|(_, path)| path).collect();
+    let mut declarations: Vec<PathBuf> = includes.into_iter().map(|(_, path)| path).collect();
+
+    let vendor = resolve(root, ".")?.join("vendor");
+    if vendor.is_dir() {
+        // Where `vendor` is, and what it is when it is a symlink.
+        let holes = [vendor.clone(), resolve(&vendor, "vendor")?];
+        if !checked
+            .iter()
+            .any(|path| holes.iter().any(|hole| path.starts_with(hole)))
+        {
+            let mut around = Vec::new();
+            for path in checked {
+                if holes.iter().any(|hole| hole.starts_with(&path)) {
+                    around.extend(without(&path, &holes)?);
+                } else {
+                    around.push(path);
+                }
+            }
+            checked = around;
+            declarations.push(vendor);
+        }
+    }
+    if checked.is_empty() {
+        return Err(Failure(CheckError::Nothing.to_string()));
+    }
+    let text = |paths: Vec<PathBuf>| {
+        paths
+            .into_iter()
+            .map(|path| {
+                path.into_os_string().into_string().map_err(|path| {
+                    Failure(format!("not a UTF-8 path: {}", path.to_string_lossy()))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
     };
-    let (a, b) = (normal(a), normal(b));
-    a.starts_with(&b) || b.starts_with(&a)
+    Ok(Project {
+        paths: text(checked)?,
+        includes: text(declarations)?,
+    })
+}
+
+/// `path` as it is on disk: absolute, with `.`, `..` and symlinks
+/// resolved. `name` is how the user wrote it.
+fn resolve(path: &Path, name: &str) -> Result<PathBuf, Failure> {
+    std::fs::canonicalize(path).map_err(|error| {
+        Failure(if error.kind() == std::io::ErrorKind::NotFound {
+            format!("no such path: {name}")
+        } else {
+            format!("cannot read {name}: {error}")
+        })
+    })
+}
+
+/// Whether `a` and `b` are the same path or one holds the other.
+fn overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// What Mago would read in `dir` but `holes`, as resolved paths: its
+/// directories and `.php` files, and the entries of those that hold a
+/// hole, down to the holes.
+fn without(dir: &Path, holes: &[PathBuf]) -> Result<Vec<PathBuf>, Failure> {
+    let unreadable =
+        |error: std::io::Error| Failure(format!("cannot read {}: {error}", dir.display()));
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(unreadable)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<_, _>>()
+        .map_err(unreadable)?;
+    entries.sort();
+    let mut kept = Vec::new();
+    for entry in entries {
+        // A broken symlink holds nothing to read.
+        let Ok(resolved) = std::fs::canonicalize(&entry) else {
+            continue;
+        };
+        if holes.contains(&entry) || holes.contains(&resolved) {
+            continue;
+        }
+        if holes.iter().any(|hole| hole.starts_with(&resolved)) {
+            kept.extend(without(&resolved, holes)?);
+        } else if resolved.is_dir()
+            || entry
+                .extension()
+                .is_some_and(|extension| extension == "php")
+        {
+            // Mago reads a file it is given by name whatever it is, and
+            // only `.php` files in a directory it walks.
+            kept.push(resolved);
+        }
+    }
+    Ok(kept)
 }
 
 /// `sea check ARGS`: prints the report and returns the exit code.
@@ -242,15 +309,13 @@ mod tests {
 
     #[test]
     fn paths_overlap_when_one_holds_the_other() {
-        let root = Path::new("/app");
-        assert!(overlap(root, "src", "src"));
-        assert!(overlap(root, "src", "./src/"));
-        assert!(overlap(root, "src", "src/../src"));
-        assert!(overlap(root, "src/Domain", "src"));
-        assert!(overlap(root, ".", "vendor"));
-        assert!(!overlap(root, "src", "vendor"));
-        assert!(!overlap(root, "src", "../../src"));
-        assert!(!overlap(root, "src", "srcs"));
+        let path = Path::new;
+        assert!(overlap(path("/app/src"), path("/app/src")));
+        assert!(overlap(path("/app/src/Domain"), path("/app/src")));
+        assert!(overlap(path("/app/src"), path("/app/src/Domain")));
+        assert!(overlap(path("/app"), path("/app/vendor")));
+        assert!(!overlap(path("/app/src"), path("/app/vendor")));
+        assert!(!overlap(path("/app/src"), path("/app/srcs")));
     }
 
     #[test]

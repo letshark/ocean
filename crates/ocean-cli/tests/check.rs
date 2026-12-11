@@ -220,6 +220,104 @@ fn an_include_that_overlaps_a_checked_path_is_refused() {
     );
 }
 
+/// What `sea check` says when `--include include` overlaps `path`.
+fn overlaps(include: &str, path: &str) -> (Option<i32>, String, String) {
+    (
+        Some(2),
+        String::new(),
+        format!(
+            "sea check: --include {include} overlaps the checked path {path}: a path is either checked or read for declarations\n"
+        ),
+    )
+}
+
+#[test]
+fn an_include_overlaps_however_it_is_spelled() {
+    let root = application("absolute", &[("src/Math.php", CLEAN)]);
+    let absolute = root.join("src").to_string_lossy().into_owned();
+    assert_eq!(
+        sea(&root, &["src", "--include", &absolute]),
+        overlaps(&absolute, "src")
+    );
+
+    let root = application("climb", &[("src/Math.php", CLEAN)]);
+    let climb = format!(
+        "../{}/src",
+        root.file_name().expect("a name").to_string_lossy()
+    );
+    assert_eq!(
+        sea(&root, &["src", "--include", &climb]),
+        overlaps(&climb, "src")
+    );
+
+    #[cfg(unix)]
+    {
+        let root = application("link", &[("src/Math.php", CLEAN)]);
+        std::os::unix::fs::symlink(root.join("src"), root.join("link")).expect("a symlink");
+        assert_eq!(
+            sea(&root, &["src", "--include", "link"]),
+            overlaps("link", "src")
+        );
+    }
+}
+
+/// A package's function, in code that would fail the check.
+const PACKAGE: &str = "<?php\n\nnamespace Acme;\n\nfunction lib(): int\n{\n    undefined_function();\n\n    return 1;\n}\n";
+
+/// The application's call to it.
+const USES_PACKAGE: &str = "<?php\n\ndeclare(strict_types=1);\n\nnamespace App;\n\nfunction run(): int\n{\n    return \\Acme\\lib();\n}\n";
+
+#[test]
+fn vendor_is_read_for_declarations_even_inside_a_checked_path() {
+    let files = [
+        ("src/Run.php", USES_PACKAGE),
+        ("vendor/acme/lib.php", PACKAGE),
+        ("composer.json", "{}\n"),
+    ];
+    let runs: [&[&str]; 4] = [&[], &["."], &["./"], &["src", "."]];
+    for args in runs {
+        // A directory name with a dot: Mago would rank `.`, spelled as
+        // that name, as specific as a file.
+        let root = application("vendor.app", &files);
+        assert_eq!(
+            sea(&root, args),
+            (Some(0), "0 errors, 0 warnings\n".to_owned(), String::new()),
+            "{args:?}"
+        );
+    }
+
+    // What `.` holds beside vendor/ is still checked.
+    let root = application(
+        "vendor-beside",
+        &[("index.php", UNDEFINED), ("vendor/acme/lib.php", PACKAGE)],
+    );
+    let (code, out, _) = sea(&root, &["."]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("  --> index.php:9:5\n"), "{out}");
+    assert!(!out.contains("vendor/"), "{out}");
+}
+
+#[test]
+fn a_check_that_reads_no_php_file_is_refused() {
+    let nothing = |name: &str, files: &[(&str, &str)], args: &[&str]| {
+        assert_eq!(
+            sea(&application(name, files), args),
+            (
+                Some(2),
+                String::new(),
+                "sea check: nothing to check: the checked paths hold no PHP file\n".to_owned()
+            ),
+            "{args:?}"
+        );
+    };
+    nothing("empty", &[("src/notes.txt", "not PHP")], &[]);
+    nothing(
+        "only-vendor",
+        &[("vendor/acme/lib.php", PACKAGE), ("README.md", "text\n")],
+        &["."],
+    );
+}
+
 #[test]
 fn help_prints_the_usage() {
     let root = application("help", &[("src/Math.php", CLEAN)]);

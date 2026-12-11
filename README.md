@@ -61,9 +61,12 @@ cargo build --release -p ocean-cli     # target/release/sea
 
 `sea check`, run from an application's root, checks `src/` (or the
 paths given) with Mago's analyzer and linter and Ocean's own lints, and
-reads `vendor/` and `--include` paths for declarations only. A path is
-either checked or included: an `--include` that is, holds or is inside
-a checked path is refused.
+reads `vendor/` and `--include` paths for declarations only. `vendor/`
+stays declarations only inside a checked path, so `sea check .` checks
+the application around it. Otherwise a path is either checked or
+included: an `--include` that is, holds or is inside a checked path is
+refused, compared as the paths are on disk (absolute, `..`, symlinks).
+A check whose paths hold no PHP file is refused too.
 
 ```sh
 sea check [--format text|json|github] [--profile dev] [--threads N] [--include PATH]... [PATH]...

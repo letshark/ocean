@@ -12,8 +12,10 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 
+use mago_analyzer::code::IssueCode;
 use mago_analyzer::plugin::create_registry_with_plugins;
 use mago_database::DatabaseReader;
+use mago_linter::rule::AnyRule;
 use mago_orchestrator::service::analysis::AnalysisService;
 use mago_orchestrator::service::lint::LintMode;
 use mago_orchestrator::{Orchestrator, OrchestratorConfiguration};
@@ -149,6 +151,24 @@ fn check(workspace: &Path, project: &Project, tool: Tool) -> Result<Vec<Diagnost
         (&a.file, a.range, &a.code, &a.message).cmp(&(&b.file, b.range, &b.code, &b.message))
     });
     Ok(diagnostics)
+}
+
+/// Every code Mago's analyzer and linter can report, as this Mago version
+/// has them; the linter's rules count whether enabled or not.
+pub fn codes() -> Vec<&'static str> {
+    let settings = mago_linter::settings::Settings {
+        php_version: PHPVersion::PHP85,
+        ..mago_linter::settings::Settings::default()
+    };
+    IssueCode::all()
+        .iter()
+        .map(IssueCode::as_str)
+        .chain(
+            AnyRule::get_all_for(&settings, None, true)
+                .iter()
+                .map(|(rule, _)| rule.code()),
+        )
+        .collect()
 }
 
 /// Mago's settings for PHP 8.5, as ADR-0008 settled them: the analyzer

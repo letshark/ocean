@@ -48,7 +48,7 @@ pub fn statement(statement: &Statement<'_>, context: &HookContext<'_, '_>, findi
             findings.push(
                 context.scope(),
                 Lint::StaticState,
-                Issue::error(format!(
+                Issue::warning(format!(
                     "`static {}` keeps its value from one request to the next.",
                     names.join(", ")
                 ))
@@ -110,7 +110,7 @@ fn report_write(
     findings.push(
         context.scope(),
         Lint::StaticState,
-        Issue::error(format!(
+        Issue::warning(format!(
             "Writing `{}` keeps a value from one request to the next.",
             describe(property)
         ))

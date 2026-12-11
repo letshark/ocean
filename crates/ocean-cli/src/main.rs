@@ -3,13 +3,27 @@
 
 use std::process::ExitCode;
 
+mod check;
+mod config;
+mod report;
+
+/// The allocator the `mago` CLI uses: parsing and analysis allocate
+/// heavily, and on the system allocator embedded analysis ran about 2.5
+/// times slower (ADR-0008).
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if matches!(args.as_slice(), [flag] if flag == "--version" || flag == "-V") {
-        println!("sea {}", env!("CARGO_PKG_VERSION"));
-        ExitCode::SUCCESS
-    } else {
-        eprintln!("usage: sea --version");
-        ExitCode::from(2)
+    match args.as_slice() {
+        [flag] if flag == "--version" || flag == "-V" => {
+            println!("sea {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        [command, rest @ ..] if command == "check" => ExitCode::from(check::main(rest)),
+        _ => {
+            eprintln!("usage: sea --version\n       {}", check::USAGE);
+            ExitCode::from(2)
+        }
     }
 }

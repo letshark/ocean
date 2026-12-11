@@ -80,7 +80,7 @@ fn report(findings: &Findings, scope: &ScopeContext<'_>, span: Span, what: &str,
     findings.push(
         scope,
         Lint::BlockingCall,
-        Issue::error(format!(
+        Issue::warning(format!(
             "`{what}` blocks the worker's thread: it {}.",
             wait.describe()
         ))

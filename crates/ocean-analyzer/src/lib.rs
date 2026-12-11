@@ -7,11 +7,13 @@
 //! The rest of Ocean sees [`Analyzer`], [`Project`], [`Tool`],
 //! [`Diagnostic`] and [`Lint`], Ocean's own rules, which run inside Mago's
 //! analysis as plugins. What `blocking-call` matches is data, in
-//! [`blocking`]. Lint levels from `ocean.toml` come with `sea check`.
+//! [`blocking`]; what a diagnostic becomes under `ocean.toml`'s lint
+//! levels, in [`levels`].
 
 use std::fmt;
 
 pub mod blocking;
+pub mod levels;
 mod mago;
 
 pub use mago::Analyzer;

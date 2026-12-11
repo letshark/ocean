@@ -52,7 +52,7 @@ pub fn statement(statement: &Statement<'_>, context: &HookContext<'_, '_>, findi
     findings.push(
         context.scope(),
         Lint::UnusedResult,
-        Issue::error("A `Result` is discarded, so its error is ignored.")
+        Issue::warning("A `Result` is discarded, so its error is ignored.")
             .with_annotation(
                 Annotation::primary(statement.span())
                     .with_message(format!("This `{}` is never used.", inferred.get_id())),

@@ -12,5 +12,16 @@ publish.workspace = true
 name = "sea"
 path = "src/main.rs"
 
+[dependencies]
+# The checks of `sea check` (ADR-0008).
+ocean-analyzer = { path = "../ocean-analyzer" }
+# ocean.toml. Read into a table and checked key by key, so serde's derive
+# is not needed; serde itself is already in the tree.
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
+# The JSON report; already in the tree through the runtime and Mago.
+serde_json = "1"
+# The global allocator the `mago` CLI uses (ADR-0008).
+mimalloc = "0.1"
+
 [lints]
 workspace = true

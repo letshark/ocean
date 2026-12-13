@@ -253,12 +253,11 @@ impl Collector {
                 .with_message("sea build builds named classes only, so this gets no environment value."),
         )
         .with_help(
-            "Give the anonymous class a constructor of its own, or use a named class; the trait's #[Env] stays read for the named classes that use it.",
+            "Give the anonymous class a constructor of its own, or use a named class: sea build reads the trait's #[Env] for a named class that uses it.",
         );
         for env in envs {
-            issue = issue.with_annotation(
-                Annotation::secondary(env).with_message("Read for a named class using the trait."),
-            );
+            issue = issue
+                .with_annotation(Annotation::secondary(env).with_message("The trait's #[Env]."));
         }
         self.misplaced
             .lock()

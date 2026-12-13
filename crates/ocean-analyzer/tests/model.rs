@@ -471,8 +471,21 @@ fn an_attribute_the_build_does_not_read_is_an_error() {
         anonymous
             .labels
             .iter()
-            .map(|label| (label.primary, label.range.line))
+            .map(|label| (label.primary, label.range.line, label.message.as_deref()))
             .collect::<Vec<_>>(),
-        [(true, 64), (false, 59)]
+        [
+            (
+                true,
+                64,
+                Some("sea build builds named classes only, so this gets no environment value.")
+            ),
+            (false, 59, Some("The trait's #[Env]."))
+        ]
+    );
+    assert_eq!(
+        anonymous.help.as_deref(),
+        Some(
+            "Give the anonymous class a constructor of its own, or use a named class: sea build reads the trait's #[Env] for a named class that uses it."
+        )
     );
 }

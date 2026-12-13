@@ -374,6 +374,18 @@ function callbacks(): array
         },
     ];
 }
+
+trait Configured
+{
+    public function __construct(#[Env('FROM_TRAIT')] private string $value) {}
+}
+
+function anonymousWithTrait(): object
+{
+    return new class('x') {
+        use Configured;
+    };
+}
 ";
 
 #[test]
@@ -402,6 +414,10 @@ fn an_attribute_the_build_does_not_read_is_an_error() {
         (44, "`#[Route]` on an anonymous class is not read."),
         (50, "`#[Env]` on a closure parameter is not read."),
         (51, "`#[Env]` on a closure parameter is not read."),
+        (
+            59,
+            "`#[Env]` on a trait constructor an anonymous class uses is not read.",
+        ),
     ];
     assert_eq!(
         misplaced,

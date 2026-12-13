@@ -363,6 +363,18 @@ impl ExpressionHook for Hook {
             .find(|class| class.span == span)
         {
             self.0.class_like(codebase, metadata, "an anonymous class");
+            // Nor is a constructor it takes from a trait. One it inherits
+            // from a named class is read for that class.
+            if let Some(declaring) =
+                codebase.get_declaring_method_class(metadata.name.as_bytes(), b"__construct")
+                && codebase
+                    .get_class_like_by_name(declaring)
+                    .is_some_and(|class| matches!(class.kind, SymbolKind::Trait))
+                && let Some(constructor) = codebase.get_method(declaring.as_bytes(), b"__construct")
+            {
+                self.0
+                    .env_on_parameters(constructor, "a trait constructor an anonymous class uses");
+            }
         }
         Ok(())
     }

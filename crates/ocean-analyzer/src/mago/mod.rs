@@ -25,8 +25,9 @@ use mago_prelude::Prelude;
 use mago_reporting::{AnnotationKind, Issue, Level};
 use mago_span::Span;
 
-use crate::{CheckError, Diagnostic, Label, Project, Range, Severity, Tool};
+use crate::{Analysis, CheckError, Diagnostic, Label, Project, Range, Severity, Tool};
 
+mod model;
 mod pragmas;
 mod rules;
 
@@ -75,16 +76,31 @@ impl Analyzer {
         project: &Project,
         tool: Tool,
     ) -> Result<Vec<Diagnostic>, CheckError> {
-        self.pool.install(|| check(workspace, project, tool))
+        self.pool
+            .install(|| check(workspace, project, tool))
+            .map(|analysis| analysis.diagnostics)
+    }
+
+    /// Analyzes `project`, as [`Self::check`] with [`Tool::Analyze`], and
+    /// reads the model of its classes ([`crate::model`]) in the same pass.
+    ///
+    /// # Errors
+    ///
+    /// [`CheckError`] when the analysis cannot run.
+    pub fn analyze(&self, workspace: &Path, project: &Project) -> Result<Analysis, CheckError> {
+        self.pool
+            .install(|| check(workspace, project, Tool::Analyze))
     }
 }
 
-/// [`Analyzer::check`], on the current rayon pool.
-fn check(workspace: &Path, project: &Project, tool: Tool) -> Result<Vec<Diagnostic>, CheckError> {
+/// [`Analyzer::check`], on the current rayon pool; [`Tool::Lint`] reads no
+/// model.
+fn check(workspace: &Path, project: &Project, tool: Tool) -> Result<Analysis, CheckError> {
     if project.paths.is_empty() {
         return Err(CheckError::Nothing);
     }
     let orchestrator = Orchestrator::new(configuration(project));
+    let collector = model::Collector::default();
     let (database, issues) = match tool {
         Tool::Analyze => {
             // Decoding the prelude and reading the project's files are
@@ -114,6 +130,7 @@ fn check(workspace: &Path, project: &Project, tool: Tool) -> Result<Vec<Diagnost
             );
             let findings = rules::Findings::default();
             rules::register(&mut registry, &findings);
+            collector.register(&mut registry);
             let mut issues: Vec<Issue> = AnalysisService::new(
                 database.read_only(),
                 metadata,
@@ -162,7 +179,10 @@ fn check(workspace: &Path, project: &Project, tool: Tool) -> Result<Vec<Diagnost
     diagnostics.sort_by(|a, b| {
         (&a.file, a.range, &a.code, &a.message).cmp(&(&b.file, b.range, &b.code, &b.message))
     });
-    Ok(diagnostics)
+    Ok(Analysis {
+        diagnostics,
+        classes: collector.finish(&files, workspace),
+    })
 }
 
 /// Mago's linter rules Ocean switches off (ADR-0008): file layout (the file
@@ -306,6 +326,29 @@ fn diagnostic(
     }
 }
 
+/// Whether `text` is one string literal without interpolation, `'a'` or
+/// `"a"`: not `'a' . 'b'`, which starts and ends with a quote too, nor
+/// `"$a"`. Attribute arguments the build or `#[Allow]` reads must be one.
+fn is_string_literal(text: &[u8]) -> bool {
+    let Some((&quote, rest)) = text.split_first() else {
+        return false;
+    };
+    if quote != b'\'' && quote != b'"' {
+        return false;
+    }
+    let mut bytes = rest.iter();
+    while let Some(&byte) = bytes.next() {
+        if byte == b'\\' {
+            bytes.next();
+        } else if byte == quote {
+            return bytes.next().is_none();
+        } else if byte == b'$' && quote == b'"' {
+            return false;
+        }
+    }
+    false
+}
+
 /// The file name (with `/`) and the range of `span`.
 fn locate(files: &impl DatabaseReader, span: Span) -> Option<(String, Range)> {
     let file = files.get(&span.file_id).ok()?;
@@ -387,7 +430,9 @@ mod tests {
     use mago_database::file::File;
     use mago_span::{Position, Span};
 
-    use super::{AnyRule, OFF, codes, linter_settings, locate, relative, switch_off};
+    use super::{
+        AnyRule, OFF, codes, is_string_literal, linter_settings, locate, relative, switch_off,
+    };
     use crate::{Analyzer, CheckError, Project, Range, Tool};
 
     #[test]
@@ -405,6 +450,27 @@ mod tests {
         let all = AnyRule::get_all_for(&linter_settings(), None, true).len();
         let run = AnyRule::get_all_for(&linter_settings(), None, false).len();
         assert_eq!(all - run, codes.not_run.len());
+    }
+
+    #[test]
+    fn a_string_literal_is_one_quoted_string() {
+        for literal in ["'a'", "\"a\"", "''", "'it\\'s'", "\"\\$a\"", "'$a'"] {
+            assert!(is_string_literal(literal.as_bytes()), "{literal}");
+        }
+        for other in [
+            "'a' . 'b'",
+            "\"a\" . \"b\"",
+            "\"$a\"",
+            "\"{$a}\"",
+            "'a",
+            "'",
+            "a",
+            "PATH",
+            "'a'b",
+            "",
+        ] {
+            assert!(!is_string_literal(other.as_bytes()), "{other}");
+        }
     }
 
     #[test]

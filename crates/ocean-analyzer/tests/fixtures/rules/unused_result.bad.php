@@ -99,6 +99,16 @@ function constantLint(): void
 }
 
 /**
+ * Nor one whose lint is a concatenation, though it starts and ends with a
+ * quote.
+ */
+#[Allow('unused-' . 'result', reason: 'the name is built')] // expect: invalid-allow, no-redundant-string-concat
+function concatenatedLint(): void
+{
+    charge(1); // expect: unused-result
+}
+
+/**
  * The allowance speaks for Result values only: a #[\NoDiscard] function of
  * another type is still Mago's to report.
  */

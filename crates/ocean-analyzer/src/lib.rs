@@ -8,15 +8,25 @@
 //! [`Diagnostic`] and [`Lint`], Ocean's own rules, which run inside Mago's
 //! analysis as plugins. What `blocking-call` matches is data, in
 //! [`blocking`]; what a diagnostic becomes under `ocean.toml`'s lint
-//! levels, in [`levels`].
+//! levels, in [`levels`]; what `sea build` reads of the application's
+//! classes, in [`model`].
 
 use std::fmt;
 
 pub mod blocking;
 pub mod levels;
 mod mago;
+pub mod model;
 
 pub use mago::Analyzer;
+
+/// What [`Analyzer::analyze`] finds: the diagnostics, sorted, and the
+/// model of every class of the checked paths, by name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Analysis {
+    pub diagnostics: Vec<Diagnostic>,
+    pub classes: Vec<model::Class>,
+}
 
 /// Ocean's own lints (ADR-0008). Their codes are Ocean's, not Mago's, so
 /// they stay the same across Mago releases: `#[Allow]` in PHP

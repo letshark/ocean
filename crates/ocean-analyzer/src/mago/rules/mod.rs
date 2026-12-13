@@ -29,6 +29,7 @@ use mago_reporting::{Annotation, Issue};
 use mago_span::Span;
 use mago_syntax::cst::{Expression, Statement};
 
+use super::is_string_literal;
 use crate::Lint;
 
 mod blocking_call;
@@ -183,13 +184,6 @@ pub fn resolve(findings: Vec<Finding>, files: &impl DatabaseReader) -> Vec<Issue
         issues.push(finding.issue);
     }
     issues
-}
-
-/// Whether `text` is a quoted string, without interpolation.
-fn is_string_literal(text: &[u8]) -> bool {
-    text.len() >= 2
-        && (text.starts_with(b"'") && text.ends_with(b"'")
-            || text.starts_with(b"\"") && text.ends_with(b"\"") && !text.contains(&b'$'))
 }
 
 /// Whether `text` is a string literal of exactly `lint`'s name.

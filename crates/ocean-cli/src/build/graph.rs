@@ -2,9 +2,11 @@
 //! constructed, and in which scope.
 //!
 //! A constructor parameter is the Request, an `#[Env]` value (`int` or
-//! `string`), an application class, or an interface the one class that
-//! `#[Binds]` it implements; one with a default value and none of these is
-//! left to its default. A class is request-scoped when it has
+//! `string`, without a default: the variable is always read), an
+//! application class, or an interface the one class that `#[Binds]` it
+//! implements; one with a default value and none of these (an interface no
+//! class binds included) is left to its default. A class is request-scoped
+//! when it has
 //! `#[RequestScoped]` or needs the Request or a request-scoped class;
 //! every other class is built once per worker and shared, so it must be
 //! `readonly`.
@@ -266,10 +268,28 @@ struct Resolver<'a, 'p> {
 impl Resolver<'_, '_> {
     /// The node of the application class `name`, asked for at `from`.
     fn node(&mut self, name: &str, from: Option<&Place>) -> Option<usize> {
+        let class = *self.classes.get(name)?;
+        if class.is_abstract {
+            // Told to each class that needs it, where it does: that is what
+            // to change.
+            let message = match self.stack.last() {
+                Some(needer) => {
+                    format!("`{needer}` needs `{name}`, which is abstract and cannot be built.")
+                }
+                None => format!("`{name}` is abstract and cannot be built."),
+            };
+            let mut problem =
+                Problem::new("unbuildable-class", from.unwrap_or(&class.place), message)
+                    .help("Depend on an interface a class #[Binds], or on a concrete class.");
+            if from.is_some() {
+                problem = problem.related(&class.place, "The abstract class.");
+            }
+            self.problems.push(problem);
+            return None;
+        }
         if let Some(done) = self.index.get(name) {
             return *done;
         }
-        let class = *self.classes.get(name)?;
         if let Some(start) = self.stack.iter().position(|on| on == name) {
             let cycle = self.stack[start..].join(" -> ");
             let mut problem = Problem::new(
@@ -293,14 +313,6 @@ impl Resolver<'_, '_> {
 
     fn build(&mut self, class: &Class) -> Option<usize> {
         let mut fine = true;
-        if class.is_abstract {
-            self.problems.push(Problem::new(
-                "unbuildable-class",
-                &class.place,
-                format!("`{}` is abstract and cannot be built.", class.name),
-            ));
-            return None;
-        }
         let mut arguments = Vec::new();
         if let Some(constructor) = &class.constructor {
             if !constructor.is_public {
@@ -465,6 +477,20 @@ impl Resolver<'_, '_> {
                 return Err(());
             }
         };
+        if parameter.has_default {
+            self.problems.push(
+                Problem::new(
+                    "invalid-env",
+                    &parameter.place,
+                    format!(
+                        "`${}` of `{}` has a default, which #[Env] never uses: the build always reads {name}.",
+                        parameter.name, class.name
+                    ),
+                )
+                .help("Remove the default, or remove #[Env] to keep the default."),
+            );
+            return Err(());
+        }
         let int = match parameter.ty {
             Type::Int => true,
             Type::String => false,

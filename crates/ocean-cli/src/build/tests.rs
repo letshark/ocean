@@ -1,6 +1,6 @@
 //! The compiler on the hello app (its artifact is the expected output,
 //! byte for byte), on an application of everything it must refuse, and on
-//! one whose generated PHP must pass the check as it is (gate 1).
+//! two whose generated PHP must pass the check as it is (gate 1).
 
 use std::path::{Path, PathBuf};
 
@@ -290,6 +290,42 @@ final readonly class ModeAsText
         return Response::text($this->mode);
     }
 }
+
+abstract class Store {}
+
+#[Route('GET', '/store')]
+final readonly class NeedsStore
+{
+    public function __construct(
+        private Store $store,
+        #[Env('PORT')] private int $port = 8080,
+    ) {}
+
+    public function __invoke(): Response
+    {
+        return Response::text('');
+    }
+}
+
+#[Route('GET', '/requests')]
+final readonly class TwoRequests
+{
+    public function __invoke(\Ocean\Http\Request $first, \Ocean\Http\Request $second): Response
+    {
+        return Response::text('');
+    }
+}
+",
+    ),
+    (
+        "src/Generated.php",
+        r"<?php
+
+declare(strict_types=1);
+
+namespace OceanBuild;
+
+final readonly class Container {}
 ",
     ),
 ];
@@ -329,6 +365,7 @@ fn what_cannot_be_compiled_is_a_problem_in_the_source() {
         ("src/Actions.php", 67, "invalid-route", "The path \"/typed/{id:int}\" gives a parameter's type."),
         ("src/Actions.php", 76, "invalid-route", "The method \"FETCH\" is not one of GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS."),
         ("src/Actions.php", 94, "duplicate-route", "GET /same/{b} answers the same requests as GET /same/{a} of `App\\First`."),
+        ("src/Generated.php", 7, "reserved-namespace", "`OceanBuild\\Container` is in the namespace OceanBuild, where sea build writes its own classes."),
         ("src/Services.php", 18, "invalid-binding", "`App\\NotOther` binds `App\\Other` but does not implement it."),
         ("src/Services.php", 24, "duplicate-binding", "`App\\Port` is bound twice, by `App\\PortOne` and `App\\PortTwo`."),
         ("src/Services.php", 27, "shared-state", "`App\\Mutable` is built once per worker and shared by every request, so it must be readonly."),
@@ -340,6 +377,9 @@ fn what_cannot_be_compiled_is_a_problem_in_the_source() {
         ("src/Services.php", 51, "unbuildable-parameter", "`$list` of `App\\Needs`'s constructor is `array`, which the build cannot provide."),
         ("src/Services.php", 52, "invalid-env", "`$limit` of `App\\Needs` reads LIMIT as `array`; #[Env] reads string or int."),
         ("src/Services.php", 53, "invalid-env", "MODE is read as int in one place and as string in another."),
+        ("src/Services.php", 83, "unbuildable-class", "`App\\NeedsStore` needs `App\\Store`, which is abstract and cannot be built."),
+        ("src/Services.php", 84, "invalid-env", "`$port` of `App\\NeedsStore` has a default, which #[Env] never uses: the build always reads PORT."),
+        ("src/Services.php", 96, "route-parameter", "`App\\TwoRequests::__invoke` takes the Request twice, as `$first` and `$second`."),
     ]
     .into_iter()
     .map(|(file, line, code, message)| (file.to_owned(), line, code, message))
@@ -424,21 +464,201 @@ final readonly class Container
     ),
 ];
 
-#[test]
-fn what_the_compiler_writes_passes_the_check() {
-    let root = application("plain", PLAIN);
+/// An application of names the generated code must not take as its own:
+/// classes named like the ones it uses (`Environment`, `EnvFailure`, an
+/// Action `Request`) or like its methods without case (`BOOT`), two short
+/// names that differ only in case, an alias already taken, and variables
+/// that must be quoted. Its request-scoped Action is built with the
+/// Request and called with it.
+const NAMES: &[(&str, &str)] = &[
+    (
+        "src/Support/Environment.php",
+        r#"<?php
+
+declare(strict_types=1);
+
+namespace App\Support;
+
+use Ocean\Di\Env;
+
+final readonly class Environment
+{
+    public function __construct(
+        #[Env("IT'S")] public string $its,
+        #[Env('TRAILING\\')] public string $trailing,
+        #[Env('\\LEADING')] public string $leading,
+    ) {}
+}
+"#,
+    ),
+    (
+        "src/Support/EnvFailure.php",
+        r"<?php
+
+declare(strict_types=1);
+
+namespace App\Support;
+
+use Ocean\Di\Env;
+
+final readonly class EnvFailure
+{
+    public function __construct(#[Env('MODE')] public int $mode) {}
+}
+",
+    ),
+    (
+        "src/Request.php",
+        r"<?php
+
+declare(strict_types=1);
+
+namespace App;
+
+use App\Support\EnvFailure;
+use App\Support\Environment;
+use Ocean\Http\Response;
+use Ocean\Routing\Route;
+
+#[Route('POST', '/request')]
+final readonly class Request
+{
+    public function __construct(
+        private Environment $environment,
+        private EnvFailure $failure,
+    ) {}
+
+    public function __invoke(\Ocean\Http\Request $request): Response
+    {
+        return Response::text($this->environment->its . $this->environment->trailing . $this->environment->leading . (string) $this->failure->mode . $request->body);
+    }
+}
+",
+    ),
+    (
+        "src/BOOT.php",
+        r"<?php
+
+declare(strict_types=1);
+
+namespace App;
+
+use Ocean\Http\Response;
+use Ocean\Routing\Route;
+
+#[Route('GET', '/boot')]
+final readonly class BOOT
+{
+    public function __construct(private \Ocean\Http\Request $request) {}
+
+    public function __invoke(\Ocean\Http\Request $again): Response
+    {
+        return Response::text($this->request->path . $again->path);
+    }
+}
+",
+    ),
+    (
+        "src/A/Foo.php",
+        r"<?php
+
+declare(strict_types=1);
+
+namespace App\A;
+
+use App\Container;
+use App\Other\AppContainer;
+use Ocean\Http\Response;
+use Ocean\Routing\Route;
+
+#[Route('GET', '/a')]
+final readonly class Foo
+{
+    public function __construct(
+        private Container $container,
+        private AppContainer $other,
+    ) {}
+
+    public function __invoke(): Response
+    {
+        return Response::text($this->container->label() . $this->other->label());
+    }
+}
+",
+    ),
+    (
+        "src/B/foo.php",
+        r"<?php
+
+declare(strict_types=1);
+
+namespace App\B;
+
+use Ocean\Http\Response;
+use Ocean\Routing\Route;
+
+#[Route('GET', '/b')]
+final readonly class foo
+{
+    public function __invoke(): Response
+    {
+        return Response::text('b');
+    }
+}
+",
+    ),
+    (
+        "src/Container.php",
+        r"<?php
+
+declare(strict_types=1);
+
+namespace App;
+
+final readonly class Container
+{
+    public function label(): string
+    {
+        return 'container';
+    }
+}
+",
+    ),
+    (
+        "src/Other/AppContainer.php",
+        r"<?php
+
+declare(strict_types=1);
+
+namespace App\Other;
+
+final readonly class AppContainer
+{
+    public function label(): string
+    {
+        return 'other';
+    }
+}
+",
+    ),
+];
+
+/// Compiles the application of `files`, then checks what it wrote as
+/// `sea check` would (analysis and lint): each file's name and contents.
+fn generated_and_checked(name: &str, files: &[(&str, &str)]) -> Vec<(&'static str, String)> {
+    let root = application(name, files);
     let analysis = analyze(&root, &["src"], vec![ocean_src()]);
-    assert_eq!(analysis.diagnostics, []);
+    assert_eq!(analysis.diagnostics, [], "{name}");
     let output = compile(
         &analysis.classes,
         &Options {
-            build: "plain-1".to_owned(),
+            build: format!("{name}-1"),
             autoload: "../vendor/autoload.php".to_owned(),
         },
     )
     .expect("compiles");
-    for (name, contents) in &output.files {
-        let path = root.join("build").join(name);
+    for (file, contents) in &output.files {
+        let path = root.join("build").join(file);
         std::fs::create_dir_all(path.parent().expect("a parent")).expect("a directory");
         std::fs::write(&path, contents).expect("a file");
     }
@@ -455,9 +675,20 @@ fn what_the_compiler_writes_passes_the_check() {
                 .expect("the check runs"),
         );
     }
-    let container = output.files[0].1.clone();
     let _ = std::fs::remove_dir_all(&root);
-    assert_eq!(diagnostics, [], "{container}");
+    let written: String = output
+        .files
+        .iter()
+        .map(|(_, contents)| contents.as_str())
+        .collect();
+    assert_eq!(diagnostics, [], "{name}:\n{written}");
+    output.files
+}
+
+#[test]
+fn what_the_compiler_writes_passes_the_check() {
+    let files = generated_and_checked("plain", PLAIN);
+    let container = &files[0].1;
     // The two Actions named Show are told apart, and so is App\Container.
     assert!(
         container.contains("use App\\Orders\\Show as OrdersShow;"),
@@ -471,4 +702,30 @@ fn what_the_compiler_writes_passes_the_check() {
         container.contains("public function tagsShow(): TagsShow"),
         "{container}"
     );
+
+    let files = generated_and_checked("names", NAMES);
+    let (container, routes) = (&files[0].1, &files[1].1);
+    for expected in [
+        "use App\\Container as AppAppContainer;",
+        "use App\\Other\\AppContainer;",
+        "use App\\B\\foo as Bfoo;",
+        "use Ocean\\Di\\Environment as DiEnvironment;",
+        "@return self|non-empty-list<DiEnvFailure>",
+        "public static function boot(DiEnvironment $env): self|array",
+        "return DiEnvironment::failures(",
+        r"$env->string('IT\'S');",
+        r"$env->string('TRAILING\\');",
+        r"$env->string('\\LEADING');",
+        "public function bOOTService(HttpRequest $request): BOOT",
+    ] {
+        assert!(container.contains(expected), "{expected}\n{container}");
+    }
+    for expected in [
+        "use App\\B\\foo as Bfoo;",
+        "($c->requestService)(request: HttpRequest::fromFrame($frame))",
+        // One Request for the Action's building and its call.
+        "(static fn (HttpRequest $request): Response => $c->bOOTService($request)(again: $request))(HttpRequest::fromFrame($frame))",
+    ] {
+        assert!(routes.contains(expected), "{expected}\n{routes}");
+    }
 }

@@ -90,6 +90,19 @@ impl Problem {
 /// Every [`Problem`] found, sorted by place; nothing is generated then.
 pub fn compile(classes: &[Class], options: &Options) -> Result<Output, Vec<Problem>> {
     let mut problems = Vec::new();
+    for class in classes.iter().filter(|class| in_namespace(&class.name)) {
+        problems.push(
+            Problem::new(
+                "reserved-namespace",
+                &class.place,
+                format!(
+                    "`{}` is in the namespace {NAMESPACE}, where sea build writes its own classes.",
+                    class.name
+                ),
+            )
+            .help("Move it to the application's own namespace."),
+        );
+    }
     let table = routes::table(classes, &mut problems);
     let graph = graph::Graph::resolve(classes, &table, &mut problems);
     if !problems.is_empty() {
@@ -109,6 +122,13 @@ pub fn compile(classes: &[Class], options: &Options) -> Result<Output, Vec<Probl
             ("worker.php", php::worker(&graph, &options.autoload)),
         ],
     })
+}
+
+/// Whether the class `name` is in [`NAMESPACE`] or below it, compared
+/// without ASCII case, as PHP compares names.
+fn in_namespace(name: &str) -> bool {
+    name.split_once('\\')
+        .is_some_and(|(first, _)| first.eq_ignore_ascii_case(NAMESPACE))
 }
 
 /// `App\Orders\Show` as `Show`.

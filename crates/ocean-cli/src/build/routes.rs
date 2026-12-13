@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use ocean_analyzer::model::{Argument, Class, Method, Place, Type};
+use ocean_analyzer::model::{Argument, Class, Method, Parameter, Place, Type};
 use ocean_artifact::{ParamKind, Route, Segment};
 
 use super::{Problem, REQUEST, RESPONSE};
@@ -54,6 +54,7 @@ impl Entry {
 /// The table of every class with `#[Route]`, by class name; what cannot
 /// be compiled goes to `problems`.
 pub fn table(classes: &[Class], problems: &mut Vec<Problem>) -> Vec<Entry> {
+    let before = problems.len();
     let mut entries: Vec<(Entry, Place)> = Vec::new();
     for class in classes.iter().filter(|class| !class.routes.is_empty()) {
         let Some(invoke) = action(class, problems) else {
@@ -65,7 +66,8 @@ pub fn table(classes: &[Class], problems: &mut Vec<Problem>) -> Vec<Entry> {
             }
         }
     }
-    if entries.is_empty() && problems.is_empty() {
+    // No route at all, not routes that were refused.
+    if entries.is_empty() && problems.len() == before {
         problems.push(
             Problem::new(
                 "no-route",
@@ -274,8 +276,8 @@ fn path_kind(
 }
 
 /// Adds the Request to `arguments` when `__invoke` asks for it, and
-/// refuses any other argument that is not in the path and has no
-/// default; whether every argument is fine.
+/// refuses it twice and any other argument that is not in the path and
+/// has no default; whether every argument is fine.
 fn request_arguments(
     class: &Class,
     invoke: &Method,
@@ -285,7 +287,7 @@ fn request_arguments(
     problems: &mut Vec<Problem>,
 ) -> bool {
     let mut fine = true;
-    let mut requests = 0;
+    let mut request: Option<&Parameter> = None;
     for parameter in &invoke.parameters {
         let in_path = route.segments().iter().any(
             |segment| matches!(segment, Segment::Param { name, .. } if name == &parameter.name),
@@ -293,8 +295,23 @@ fn request_arguments(
         if in_path {
             continue;
         }
-        if matches!(&parameter.ty, Type::Named { name, .. } if name == REQUEST) && requests == 0 {
-            requests += 1;
+        let is_request = matches!(&parameter.ty, Type::Named { name, .. } if name == REQUEST);
+        if is_request && let Some(first) = request {
+            problems.push(
+                Problem::new(
+                    "route-parameter",
+                    &parameter.place,
+                    format!(
+                        "`{}::__invoke` takes the Request twice, as `${}` and `${}`.",
+                        class.name, first.name, parameter.name
+                    ),
+                )
+                .related(&first.place, "The first.")
+                .help("Take the Request once: it is the same request."),
+            );
+            fine = false;
+        } else if is_request {
+            request = Some(parameter);
             arguments.push(Invoke::Request {
                 name: parameter.name.clone(),
             });

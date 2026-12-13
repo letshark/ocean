@@ -3,6 +3,11 @@
 
 use std::process::ExitCode;
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the sea build command (plan step 14c) calls it")
+)]
+mod build;
 mod check;
 mod config;
 mod report;

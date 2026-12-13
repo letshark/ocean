@@ -4,21 +4,21 @@ declare(strict_types=1);
 
 namespace Ocean\Tests\Apps\Hello;
 
-use Ocean\Artifact\Container;
 use Ocean\Di\EnvError;
 use Ocean\Di\EnvFailure;
 use Ocean\Di\Environment;
 use Ocean\Http\Request;
 use Ocean\TestApps\Hello\Orders\ShowOrder\ShowOrderAction;
 use Ocean\Worker\Frame\RequestFrame;
+use OceanBuild\Container;
 use PHPUnit\Framework\Attributes\CoversNothing;
 use PHPUnit\Framework\TestCase;
 
 require_once \dirname(__DIR__, 3) . '/apps/hello/artifact/Container.php';
 
 /**
- * The hello app's compiled container, in the shape `sea build` will
- * generate: environment read at boot, worker-scoped services built once,
+ * The hello app's compiled container, as `sea build` writes it:
+ * environment read at boot, worker-scoped services built once,
  * request-scoped ones per request.
  */
 #[CoversNothing]

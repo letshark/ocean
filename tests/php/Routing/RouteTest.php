@@ -4,8 +4,6 @@ declare(strict_types=1);
 
 namespace Ocean\Tests\Routing;
 
-use Ocean\Artifact\Container;
-use Ocean\Artifact\Routes;
 use Ocean\Di\Environment;
 use Ocean\Routing\Route;
 use Ocean\TestApps\Hello\Hello;
@@ -13,6 +11,8 @@ use Ocean\TestApps\Hello\Orders\PlaceOrder\PlaceOrderAction;
 use Ocean\TestApps\Hello\Orders\ShowOrder\ShowOrderAction;
 use Ocean\TestApps\Hello\Tags\ShowTagPage;
 use Ocean\Worker\Frame\RequestFrame;
+use OceanBuild\Container;
+use OceanBuild\Routes;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
 
@@ -20,8 +20,8 @@ require_once \dirname(__DIR__, 2) . '/apps/hello/artifact/Container.php';
 require_once \dirname(__DIR__, 2) . '/apps/hello/artifact/Routes.php';
 
 /**
- * The Route attribute as `sea build` will read it (here through
- * reflection, which only the tests use), and the hello app's compiled
+ * The Route attribute (read here through reflection, which only the
+ * tests use; `sea build` reads the source), and the hello app's compiled
  * handler, which calls an Action by route id.
  */
 #[CoversClass(Route::class)]
@@ -47,11 +47,11 @@ final class RouteTest extends TestCase
         $routes = self::routes();
 
         self::assertSame('Hello from an Action', $routes->handle(self::request(0, []))->body);
-        self::assertSame('{"id":42,"quantity":2}', $routes->handle(self::request(1, [42]))->body);
-        self::assertSame(410, $routes->handle(self::request(2, [7]))->status);
-        self::assertSame('tag café, page 3', $routes->handle(self::request(3, ['café', 3]))->body);
+        self::assertSame('{"id":42,"quantity":2}', $routes->handle(self::request(2, [42]))->body);
+        self::assertSame(410, $routes->handle(self::request(3, [7]))->status);
+        self::assertSame('tag café, page 3', $routes->handle(self::request(4, ['café', 3]))->body);
 
-        $placed = $routes->handle(new RequestFrame(1, 4, [], 'POST', '/orders', [], '{"quantity":3}'));
+        $placed = $routes->handle(new RequestFrame(1, 1, [], 'POST', '/orders', [], '{"quantity":3}'));
         self::assertSame([201, '{"id":100,"quantity":3}'], [$placed->status, $placed->body]);
     }
 
@@ -62,7 +62,7 @@ final class RouteTest extends TestCase
         // An unknown id; a type, a count or an order the Action does not
         // take, including an extra parameter for an Action that takes none,
         // as a swapped table sends it.
-        foreach ([[5, []], [1, ['42']], [3, [3, 'café']], [1, []], [1, [1, 2]], [0, [42]], [4, [1]]] as [$route, $params]) {
+        foreach ([[5, []], [2, ['42']], [4, [3, 'café']], [2, []], [2, [1, 2]], [0, [42]], [1, [1]]] as [$route, $params]) {
             try {
                 $routes->handle(self::request($route, $params));
                 self::fail("route {$route} was answered");
@@ -72,11 +72,11 @@ final class RouteTest extends TestCase
         }
 
         try {
-            $routes->handle(self::request(3, [42, 'x']));
-            self::fail('route 3 was answered');
+            $routes->handle(self::request(4, [42, 'x']));
+            self::fail('route 4 was answered');
         } catch (\LogicException $error) {
             self::assertStringStartsWith(
-                'route 3 calls Ocean\TestApps\Hello\Tags\ShowTagPage(string, int) but the request has (int, string)',
+                'route 4 calls Ocean\TestApps\Hello\Tags\ShowTagPage(string, int) but the request has (int, string)',
                 $error->getMessage(),
             );
         }

@@ -15,6 +15,8 @@ path = "src/main.rs"
 [dependencies]
 # The checks of `sea check` (ADR-0008).
 ocean-analyzer = { path = "../ocean-analyzer" }
+# The artifact `sea build` writes: its route table and manifest.
+ocean-artifact = { path = "../ocean-artifact" }
 # ocean.toml. Read into a table and checked key by key, so serde's derive
 # is not needed; serde itself is already in the tree.
 toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }

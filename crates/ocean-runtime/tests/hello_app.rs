@@ -1,7 +1,7 @@
 //! An application end to end: `tests/apps/hello`, Actions with `#[Route]`
 //! and an order slice in Action-Domain-Responder form, served from its
-//! artifact (`tests/apps/hello/artifact`, in the shape `sea build` will
-//! generate) with the manifest written from the same route list. The
+//! artifact (`tests/apps/hello/artifact`, what `sea build`'s compiler
+//! writes) with the manifest written from the same route list. The
 //! runtime matches the route, PHP takes the Action of that route id from
 //! the compiled container (booted from the environment at worker start)
 //! and calls it with typed parameters (and the Request, for an Action that
@@ -16,10 +16,16 @@ use common::{Artifact, BIN, Runtime, find, get, logged, read_reply, send_body};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-/// The table `sea build` would compile from the attributes, in the order of
-/// `tests/apps/hello/artifact/Routes.php`.
+/// The table `sea build` compiles from the attributes (by Action, then
+/// attribute), in the order of `tests/apps/hello/artifact/Routes.php`;
+/// `sea`'s build tests hold the two equal.
 const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/hello", "Ocean\\TestApps\\Hello\\Hello"),
+    (
+        "POST",
+        "/orders",
+        "Ocean\\TestApps\\Hello\\Orders\\PlaceOrder\\PlaceOrderAction",
+    ),
     (
         "GET",
         "/orders/{id:int}",
@@ -34,11 +40,6 @@ const ROUTES: &[(&str, &str, &str)] = &[
         "GET",
         "/tags/{tag}/{page:int}",
         "Ocean\\TestApps\\Hello\\Tags\\ShowTagPage",
-    ),
-    (
-        "POST",
-        "/orders",
-        "Ocean\\TestApps\\Hello\\Orders\\PlaceOrder\\PlaceOrderAction",
     ),
 ];
 

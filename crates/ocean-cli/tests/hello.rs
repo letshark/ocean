@@ -1,6 +1,6 @@
-//! `sea check` on the hello app: its own code and its hand-written
-//! artifact, the shape `sea build` will generate, pass with no setting
-//! (gate 1: what the build writes must pass the check). The framework's
+//! `sea check` on the hello app: its own code and its artifact, what
+//! `sea build`'s compiler writes, pass with no setting (gate 1: what the
+//! build writes must pass the check). The framework's
 //! `src/` gives the declarations, as `vendor/` will.
 
 use std::path::Path;

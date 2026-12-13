@@ -84,7 +84,26 @@ fn method(class: &Class, method: &Method) -> String {
 }
 
 fn parameter(parameter: &Parameter) -> String {
-    let ty = match &parameter.ty {
+    let ty = ty(&parameter.ty);
+    let mut out = format!(
+        "{}{}: {ty}",
+        if parameter.is_by_reference { "&" } else { "" },
+        parameter.name
+    );
+    if parameter.is_variadic {
+        out.push_str("...");
+    }
+    if parameter.has_default {
+        out.push_str(" = default");
+    }
+    if let Some(env) = &parameter.env {
+        let _ = write!(out, " #[Env {}]", argument(env));
+    }
+    out
+}
+
+fn ty(ty: &Type) -> String {
+    match ty {
         Type::None => "-".to_owned(),
         Type::Int => "int".to_owned(),
         Type::String => "string".to_owned(),
@@ -103,22 +122,7 @@ fn parameter(parameter: &Parameter) -> String {
             if *in_application { "app" } else { "include" }
         ),
         Type::Other(written) => format!("other {written}"),
-    };
-    let mut out = format!(
-        "{}{}: {ty}",
-        if parameter.is_by_reference { "&" } else { "" },
-        parameter.name
-    );
-    if parameter.is_variadic {
-        out.push_str("...");
     }
-    if parameter.has_default {
-        out.push_str(" = default");
-    }
-    if let Some(env) = &parameter.env {
-        let _ = write!(out, " #[Env {}]", argument(env));
-    }
-    out
 }
 
 fn argument(argument: &Argument) -> String {
@@ -204,6 +208,15 @@ fn the_hello_app_reads_as_it_is_written() {
          invoke(tag: string, page: int)",
     ];
     assert_eq!(summaries, expected);
+
+    // Every Action returns a Response.
+    let returns: Vec<String> = analysis
+        .classes
+        .iter()
+        .filter_map(|class| class.invoke.as_ref())
+        .map(|invoke| ty(&invoke.returns))
+        .collect();
+    assert_eq!(returns, ["Ocean\\Http\\Response (class, include)"; 4]);
 
     // Places are the source's, relative to the workspace.
     let hello = class(&analysis, "Ocean\\TestApps\\Hello\\Hello");
@@ -301,6 +314,16 @@ fn every_form_of_an_attribute_and_a_signature_is_told_apart() {
              new(named: string #[Env NAMED], constant: string #[Env <not literal>], concatenated: string #[Env <not literal>], &reference: int) not public",
         ]
     );
+
+    let returns = |name: &str| {
+        class(&analysis, name)
+            .invoke
+            .as_ref()
+            .or(class(&analysis, name).constructor.as_ref())
+            .map(|method| ty(&method.returns))
+    };
+    assert_eq!(returns("App\\Edge").as_deref(), Some("other void"));
+    assert_eq!(returns("App\\Base").as_deref(), Some("-"));
 
     // A missing argument is placed at its attribute; one that is not a
     // literal, at what is written.

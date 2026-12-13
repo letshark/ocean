@@ -112,6 +112,8 @@ pub struct Method {
     pub is_static: bool,
     pub is_abstract: bool,
     pub parameters: Vec<Parameter>,
+    /// The declared return type.
+    pub returns: Type,
     /// The method's name in its declaration.
     pub place: Place,
 }

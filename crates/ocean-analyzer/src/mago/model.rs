@@ -27,6 +27,7 @@ use mago_codex::metadata::attribute::AttributeMetadata;
 use mago_codex::metadata::class_like::ClassLikeMetadata;
 use mago_codex::metadata::function_like::FunctionLikeMetadata;
 use mago_codex::metadata::parameter::FunctionLikeParameterMetadata;
+use mago_codex::metadata::ttype::TypeMetadata;
 use mago_codex::symbol::SymbolKind;
 use mago_codex::ttype::TType;
 use mago_codex::ttype::atomic::TAtomic;
@@ -69,6 +70,7 @@ struct RawMethod {
     is_abstract: bool,
     span: Span,
     parameters: Vec<RawParameter>,
+    returns: RawType,
 }
 
 #[derive(Debug, Clone)]
@@ -451,12 +453,16 @@ fn method(codebase: &CodebaseMetadata, class: &[u8], name: &[u8]) -> Option<RawM
             .iter()
             .map(|parameter| raw_parameter(codebase, &declared_in, parameter))
             .collect(),
+        returns: raw_type(
+            codebase,
+            &declared_in,
+            function.return_type_declaration_metadata.as_ref(),
+        ),
         declared_in,
     })
 }
 
-/// `parameter` of a method `declared_in` that class: `parent` is its
-/// parent, as PHP reads it there.
+/// `parameter` of a method `declared_in` that class.
 fn raw_parameter(
     codebase: &CodebaseMetadata,
     declared_in: &str,
@@ -465,65 +471,77 @@ fn raw_parameter(
     let name = text(parameter.get_name().0.as_bytes());
     RawParameter {
         name: name.strip_prefix('$').unwrap_or(&name).to_owned(),
-        ty: parameter
-            .get_type_declaration_metadata()
-            .map_or(RawType::None, |declared| {
-                let union = &declared.type_union;
-                // A declared class is a named object; one the analysis
-                // found no declaration of stays a reference to its name.
-                // `Foo&Bar` or `Foo<T>` is not one name: it stays as
-                // written.
-                let named = match union.is_single().then(|| union.get_single()) {
-                    Some(TAtomic::Object(TObject::Named(object)))
-                        if !object.is_static
-                            && object.intersection_types.is_none()
-                            && object.type_parameters.is_none() =>
-                    {
-                        Some(object.name)
-                    }
-                    Some(
-                        TAtomic::Object(TObject::Enum(TEnum { name, case: None }))
-                        | TAtomic::Reference(TReference::Symbol {
-                            name,
-                            parameters: None,
-                            intersection_types: None,
-                            ..
-                        }),
-                    ) => Some(*name),
-                    _ => None,
-                };
-                let named = match named {
-                    Some(name) if name.as_bytes().eq_ignore_ascii_case(b"parent") => codebase
-                        .get_class_like(declared_in.as_bytes())
-                        .and_then(|class| class.direct_parent_class),
-                    other => other,
-                };
-                if let Some(named) = named {
-                    let found = codebase.get_class_like_by_name(named);
-                    RawType::Named {
-                        name: declared_name(codebase, named.as_bytes()),
-                        kind: found.map_or(Kind::Unknown, |class| match class.kind {
-                            SymbolKind::Class => Kind::Class,
-                            SymbolKind::Interface => Kind::Interface,
-                            SymbolKind::Enum => Kind::Enum,
-                            SymbolKind::Trait => Kind::Trait,
-                        }),
-                        file: found.map(|class| class.span.file_id),
-                    }
-                } else if declared_as(union, "int") {
-                    RawType::Int
-                } else if declared_as(union, "string") {
-                    RawType::String
-                } else {
-                    RawType::Other(declared.span)
-                }
-            }),
+        ty: raw_type(
+            codebase,
+            declared_in,
+            parameter.get_type_declaration_metadata(),
+        ),
         attributes: parameter.attributes.clone(),
         has_default: parameter.flags.has_default(),
         is_variadic: parameter.flags.is_variadic(),
         is_by_reference: parameter.flags.is_by_reference(),
         span: parameter.get_span(),
     }
+}
+
+/// A type `declared` in a method of `declared_in`: `parent` is that
+/// class's parent, as PHP reads it there.
+fn raw_type(
+    codebase: &CodebaseMetadata,
+    declared_in: &str,
+    declared: Option<&TypeMetadata>,
+) -> RawType {
+    declared.map_or(RawType::None, |declared| {
+        let union = &declared.type_union;
+        // A declared class is a named object; one the analysis
+        // found no declaration of stays a reference to its name.
+        // `Foo&Bar` or `Foo<T>` is not one name: it stays as
+        // written.
+        let named = match union.is_single().then(|| union.get_single()) {
+            Some(TAtomic::Object(TObject::Named(object)))
+                if !object.is_static
+                    && object.intersection_types.is_none()
+                    && object.type_parameters.is_none() =>
+            {
+                Some(object.name)
+            }
+            Some(
+                TAtomic::Object(TObject::Enum(TEnum { name, case: None }))
+                | TAtomic::Reference(TReference::Symbol {
+                    name,
+                    parameters: None,
+                    intersection_types: None,
+                    ..
+                }),
+            ) => Some(*name),
+            _ => None,
+        };
+        let named = match named {
+            Some(name) if name.as_bytes().eq_ignore_ascii_case(b"parent") => codebase
+                .get_class_like(declared_in.as_bytes())
+                .and_then(|class| class.direct_parent_class),
+            other => other,
+        };
+        if let Some(named) = named {
+            let found = codebase.get_class_like_by_name(named);
+            RawType::Named {
+                name: declared_name(codebase, named.as_bytes()),
+                kind: found.map_or(Kind::Unknown, |class| match class.kind {
+                    SymbolKind::Class => Kind::Class,
+                    SymbolKind::Interface => Kind::Interface,
+                    SymbolKind::Enum => Kind::Enum,
+                    SymbolKind::Trait => Kind::Trait,
+                }),
+                file: found.map(|class| class.span.file_id),
+            }
+        } else if declared_as(union, "int") {
+            RawType::Int
+        } else if declared_as(union, "string") {
+            RawType::String
+        } else {
+            RawType::Other(declared.span)
+        }
+    })
 }
 
 /// Whether `union` is exactly the native type `id`: `int` alone, not
@@ -617,27 +635,32 @@ impl<F: DatabaseReader> Source<'_, F> {
                 .into_iter()
                 .map(|parameter| self.parameter(parameter))
                 .collect(),
+            returns: self.ty(raw.returns),
+        }
+    }
+
+    fn ty(&self, raw: RawType) -> Type {
+        match raw {
+            RawType::None => Type::None,
+            RawType::Int => Type::Int,
+            RawType::String => Type::String,
+            RawType::Named { name, kind, file } => Type::Named {
+                name,
+                kind,
+                in_application: file.is_some_and(|file| self.in_application(file)),
+            },
+            RawType::Other(span) => Type::Other(
+                self.written(span)
+                    .map(|written| text(&written))
+                    .unwrap_or_default(),
+            ),
         }
     }
 
     fn parameter(&self, raw: RawParameter) -> Parameter {
         Parameter {
             name: raw.name,
-            ty: match raw.ty {
-                RawType::None => Type::None,
-                RawType::Int => Type::Int,
-                RawType::String => Type::String,
-                RawType::Named { name, kind, file } => Type::Named {
-                    name,
-                    kind,
-                    in_application: file.is_some_and(|file| self.in_application(file)),
-                },
-                RawType::Other(span) => Type::Other(
-                    self.written(span)
-                        .map(|written| text(&written))
-                        .unwrap_or_default(),
-                ),
-            },
+            ty: self.ty(raw.ty),
             env: raw
                 .attributes
                 .iter()

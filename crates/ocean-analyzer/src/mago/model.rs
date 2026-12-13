@@ -203,6 +203,69 @@ impl Collector {
         }
     }
 
+    /// Reports the anonymous class `metadata` (at `at`, its `new class`)
+    /// when its constructor comes from a trait, by its own `use` and not
+    /// through a named parent class, and has `#[Env]` parameters: an
+    /// anonymous class is not built, so they get no value there. The
+    /// attributes stay right for the named classes using the trait, so
+    /// the error is the anonymous class's.
+    fn trait_constructor(
+        &self,
+        codebase: &CodebaseMetadata,
+        metadata: &ClassLikeMetadata,
+        at: Span,
+    ) {
+        let Some(declaring) =
+            codebase.get_declaring_method_class(metadata.name.as_bytes(), b"__construct")
+        else {
+            return;
+        };
+        let from_trait = codebase
+            .get_class_like_by_name(declaring)
+            .is_some_and(|class| matches!(class.kind, SymbolKind::Trait));
+        let through_parent = metadata.direct_parent_class.is_some_and(|parent| {
+            codebase.get_declaring_method_class(parent.as_bytes(), b"__construct")
+                == Some(declaring)
+        });
+        if !from_trait || through_parent {
+            return;
+        }
+        let Some(constructor) = codebase.get_method(declaring.as_bytes(), b"__construct") else {
+            return;
+        };
+        let envs: Vec<Span> = constructor
+            .parameters
+            .iter()
+            .flat_map(|parameter| &parameter.attributes)
+            .filter(|attribute| is(attribute, ENV_ATTRIBUTE))
+            .map(|attribute| attribute.span)
+            .collect();
+        if envs.is_empty() {
+            return;
+        }
+        let trait_name = declared_name(codebase, declaring.as_bytes());
+        let mut issue = Issue::error(format!(
+            "An anonymous class takes its constructor from `{trait_name}`, whose `#[Env]` it does not get."
+        ))
+        .with_code(MISPLACED_ATTRIBUTE)
+        .with_annotation(
+            Annotation::primary(at)
+                .with_message("sea build builds named classes only, so this gets no environment value."),
+        )
+        .with_help(
+            "Give the anonymous class a constructor of its own, or use a named class; the trait's #[Env] stays read for the named classes that use it.",
+        );
+        for env in envs {
+            issue = issue.with_annotation(
+                Annotation::secondary(env).with_message("Read for a named class using the trait."),
+            );
+        }
+        self.misplaced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(issue);
+    }
+
     fn misplace(&self, span: Span, short: &str, what: &str) {
         let read = match short {
             "Route" => "on a class, whose __invoke answers the route",
@@ -352,9 +415,9 @@ impl ExpressionHook for Hook {
             }
             return Ok(());
         }
-        if !matches!(expression, Expression::AnonymousClass(_)) {
+        let Expression::AnonymousClass(anonymous) = expression else {
             return Ok(());
-        }
+        };
         let codebase = context.codebase();
         let span = expression.span();
         if let Some(metadata) = codebase
@@ -363,18 +426,11 @@ impl ExpressionHook for Hook {
             .find(|class| class.span == span)
         {
             self.0.class_like(codebase, metadata, "an anonymous class");
-            // Nor is a constructor it takes from a trait. One it inherits
-            // from a named class is read for that class.
-            if let Some(declaring) =
-                codebase.get_declaring_method_class(metadata.name.as_bytes(), b"__construct")
-                && codebase
-                    .get_class_like_by_name(declaring)
-                    .is_some_and(|class| matches!(class.kind, SymbolKind::Trait))
-                && let Some(constructor) = codebase.get_method(declaring.as_bytes(), b"__construct")
-            {
-                self.0
-                    .env_on_parameters(constructor, "a trait constructor an anonymous class uses");
-            }
+            self.0.trait_constructor(
+                codebase,
+                metadata,
+                anonymous.new.span.join(anonymous.class.span),
+            );
         }
         Ok(())
     }

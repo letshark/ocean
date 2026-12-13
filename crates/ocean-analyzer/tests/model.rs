@@ -386,6 +386,21 @@ function anonymousWithTrait(): object
         use Configured;
     };
 }
+
+final class Named
+{
+    use Configured;
+}
+
+class TraitBased
+{
+    use Configured;
+}
+
+function anonymousExtendingTraitBased(): object
+{
+    return new class('x') extends TraitBased {};
+}
 ";
 
 #[test]
@@ -414,9 +429,12 @@ fn an_attribute_the_build_does_not_read_is_an_error() {
         (44, "`#[Route]` on an anonymous class is not read."),
         (50, "`#[Env]` on a closure parameter is not read."),
         (51, "`#[Env]` on a closure parameter is not read."),
+        // At the anonymous class that uses the trait itself, not at the
+        // attribute, which the named classes read; not at the one that
+        // takes the constructor through a named class.
         (
-            59,
-            "`#[Env]` on a trait constructor an anonymous class uses is not read.",
+            64,
+            "An anonymous class takes its constructor from `App\\Configured`, whose `#[Env]` it does not get.",
         ),
     ];
     assert_eq!(
@@ -433,9 +451,28 @@ fn an_attribute_the_build_does_not_read_is_an_error() {
             .filter(|diagnostic| diagnostic.code.as_deref() == Some("misplaced-attribute"))
             .all(|diagnostic| diagnostic.severity == ocean_analyzer::Severity::Error)
     );
-    // The constructor's #[Env] is read, and only the class is a class.
+    // A constructor's #[Env] is read, its trait's too for a named class;
+    // only classes are classes.
     assert_eq!(
         analysis.classes.iter().map(summary).collect::<Vec<_>>(),
-        ["App\\Uses final\n  new(read: string #[Env READ])"]
+        [
+            "App\\Named final\n  new(value: string #[Env FROM_TRAIT]) in App\\Configured",
+            "App\\TraitBased\n  new(value: string #[Env FROM_TRAIT]) in App\\Configured",
+            "App\\Uses final\n  new(read: string #[Env READ])",
+        ]
+    );
+    // The error at the anonymous class points at the attribute too.
+    let anonymous = analysis
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.range.line == 64)
+        .expect("the anonymous class is reported");
+    assert_eq!(
+        anonymous
+            .labels
+            .iter()
+            .map(|label| (label.primary, label.range.line))
+            .collect::<Vec<_>>(),
+        [(true, 64), (false, 59)]
     );
 }

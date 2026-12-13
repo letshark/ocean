@@ -706,18 +706,22 @@ impl<F: DatabaseReader> Source<'_, F> {
                 Literal::String if is_string_literal(&written) => {
                     value.get_single_literal_string_value().map(text)
                 }
-                Literal::Class if is_class_constant(&written) => value
-                    .get_single_class_string_value()
-                    .map(|class| text(class.as_bytes())),
+                // A class's name without the leading `\`; a string's is
+                // its value as written, `\` included.
+                Literal::Class if is_class_constant(&written) => {
+                    value.get_single_class_string_value().map(|class| {
+                        text(
+                            class
+                                .as_bytes()
+                                .strip_prefix(b"\\")
+                                .unwrap_or(class.as_bytes()),
+                        )
+                    })
+                }
                 Literal::String | Literal::Class => None,
             });
         match value {
-            Some(value) => Argument::Value {
-                value: value
-                    .strip_prefix('\\')
-                    .map_or(value.clone(), str::to_owned),
-                place,
-            },
+            Some(value) => Argument::Value { value, place },
             None => Argument::NotLiteral { place },
         }
     }

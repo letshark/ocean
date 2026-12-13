@@ -277,6 +277,7 @@ final readonly class Envs
         #[Env(name: 'NAMED')] private string $named,
         #[Env(PATH)] private string $constant,
         #[Env('A' . 'B')] private string $concatenated,
+        #[Env('\\LEADING')] private string $leading,
         int &$reference,
     ) {}
 }
@@ -311,7 +312,7 @@ fn every_form_of_an_attribute_and_a_signature_is_told_apart() {
              new(count: int = default) in App\\Base\n  \
              invoke(a: other ?int, b: other int|string, c: -, d: App\\Base (class, app), e: App\\Missing (unknown), f: other Narrow&Port, rest: string...) static",
             "App\\Envs final readonly\n  \
-             new(named: string #[Env NAMED], constant: string #[Env <not literal>], concatenated: string #[Env <not literal>], &reference: int) not public",
+             new(named: string #[Env NAMED], constant: string #[Env <not literal>], concatenated: string #[Env <not literal>], leading: string #[Env \\LEADING], &reference: int) not public",
         ]
     );
 

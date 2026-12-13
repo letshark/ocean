@@ -7,12 +7,20 @@
 //!
 //! The analysis reads every file once; the model costs one hook per class
 //! declaration, not a second pass.
+//!
+//! Ocean's attributes where the build does not read them (`#[Route]` on an
+//! enum, an interface, a trait or an anonymous class, `#[Env]` on a
+//! parameter that is not a class constructor's) are reported as
+//! `misplaced-attribute` errors: PHP accepts them there, and a route or a
+//! binding would otherwise be lost without a word.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use mago_analyzer::plugin::{
-    ClassDeclarationHook, HookContext, HookResult, PluginRegistry, Provider, ProviderMeta,
+    ClassDeclarationHook, EnumDeclarationHook, ExpressionHook, FunctionDeclarationHook,
+    HookContext, HookResult, InterfaceDeclarationHook, PluginRegistry, Provider, ProviderMeta,
+    TraitDeclarationHook,
 };
 use mago_codex::metadata::CodebaseMetadata;
 use mago_codex::metadata::attribute::AttributeMetadata;
@@ -29,8 +37,9 @@ use mago_codex::ttype::union::TUnion;
 use mago_codex::visibility::Visibility;
 use mago_database::DatabaseReader;
 use mago_database::file::{FileId, FileType};
-use mago_span::Span;
-use mago_syntax::cst::Class as ClassDeclaration;
+use mago_reporting::{Annotation, Issue};
+use mago_span::{HasSpan, Span};
+use mago_syntax::cst::{Class as ClassDeclaration, Enum, Expression, Function, Interface, Trait};
 
 use super::{is_string_literal, locate, relative};
 use crate::model::{
@@ -87,26 +96,144 @@ enum RawType {
     Other(Span),
 }
 
-/// The classes the hook saw. The analyzer runs files on several threads,
-/// hence the mutex.
+/// What the hooks saw. The analyzer runs files on several threads, hence
+/// the mutexes.
 #[derive(Debug, Clone, Default)]
-pub struct Collector(Arc<Mutex<Vec<Raw>>>);
+pub struct Collector {
+    classes: Arc<Mutex<Vec<Raw>>>,
+    misplaced: Arc<Mutex<Vec<Issue>>>,
+}
 
 impl Collector {
-    /// Registers the hook that collects into this collector.
+    /// Registers the hooks that collect into this collector.
     pub fn register(&self, registry: &mut PluginRegistry) {
         registry.register_class_hook(Hook(self.clone()));
+        registry.register_interface_hook(Hook(self.clone()));
+        registry.register_trait_hook(Hook(self.clone()));
+        registry.register_enum_hook(Hook(self.clone()));
+        registry.register_function_decl_hook(Hook(self.clone()));
+        registry.register_expression_hook(Hook(self.clone()));
     }
 
     /// The model of every class collected, by name; `files` holds the
     /// analyzed files and `workspace` is what places are relative to.
     pub fn finish(&self, files: &impl DatabaseReader, workspace: &Path) -> Vec<Class> {
-        let mut raws = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut raws =
+            std::mem::take(&mut *self.classes.lock().unwrap_or_else(PoisonError::into_inner));
         raws.sort_by(|a, b| a.name.cmp(&b.name));
         raws.dedup_by(|a, b| a.name == b.name);
         let source = Source { files, workspace };
         raws.into_iter().map(|raw| source.class(raw)).collect()
     }
+
+    /// A `misplaced-attribute` error for each of Ocean's attributes where
+    /// the build does not read it, once per attribute.
+    pub fn misplaced(&self) -> Vec<Issue> {
+        let mut issues = std::mem::take(
+            &mut *self
+                .misplaced
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let key = |issue: &Issue| {
+            issue
+                .annotations
+                .first()
+                .map(|annotation| (annotation.span.file_id, annotation.span.start.offset))
+        };
+        issues.sort_by_key(|issue| key(issue));
+        issues.dedup_by(|a, b| key(a) == key(b));
+        issues
+    }
+
+    fn push_class(&self, raw: Raw) {
+        self.classes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(raw);
+    }
+
+    /// Reports Ocean's class attributes on `metadata`, which is `what` (an
+    /// interface, an enum, ...), and `#[Env]` on its methods' parameters.
+    fn class_like(&self, codebase: &CodebaseMetadata, metadata: &ClassLikeMetadata, what: &str) {
+        for attribute in &metadata.attributes {
+            if let Some(short) = CLASS_ATTRIBUTES
+                .iter()
+                .find(|name| is(attribute, name))
+                .map(|name| short_name(name))
+            {
+                self.misplace(attribute.span, short, what);
+            }
+        }
+        self.env_on_methods(codebase, metadata, false);
+    }
+
+    /// Reports `#[Env]` on the parameters of the methods `metadata`
+    /// declares, the constructor's too unless `constructor_read`.
+    fn env_on_methods(
+        &self,
+        codebase: &CodebaseMetadata,
+        metadata: &ClassLikeMetadata,
+        constructor_read: bool,
+    ) {
+        let mut methods: Vec<_> = metadata
+            .declaring_method_ids
+            .iter()
+            .filter(|(_, id)| id.get_class_name() == metadata.name)
+            .map(|(name, _)| *name)
+            .collect();
+        methods.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        for name in methods {
+            if constructor_read && name.as_bytes().eq_ignore_ascii_case(b"__construct") {
+                continue;
+            }
+            if let Some(method) = codebase.get_method(metadata.name.as_bytes(), name.as_bytes()) {
+                self.env_on_parameters(method, "a method parameter");
+            }
+        }
+    }
+
+    fn env_on_parameters(&self, function: &FunctionLikeMetadata, what: &str) {
+        for parameter in &function.parameters {
+            for attribute in &parameter.attributes {
+                if is(attribute, ENV_ATTRIBUTE) {
+                    self.misplace(attribute.span, "Env", what);
+                }
+            }
+        }
+    }
+
+    fn misplace(&self, span: Span, short: &str, what: &str) {
+        let read = match short {
+            "Route" => "on a class, whose __invoke answers the route",
+            "Binds" => "on a class that implements the interface",
+            "RequestScoped" => "on a class",
+            _ => "on a constructor parameter of a class",
+        };
+        let issue = Issue::error(format!("`#[{short}]` on {what} is not read."))
+            .with_code(MISPLACED_ATTRIBUTE)
+            .with_annotation(
+                Annotation::primary(span)
+                    .with_message(format!("sea build reads #[{short}] only {read}.")),
+            )
+            .with_help(format!("Move #[{short}] {read}, or remove it."));
+        self.misplaced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(issue);
+    }
+}
+
+/// The code of one of Ocean's attributes where the build does not read
+/// it: an error, as a route or a binding would be lost without a word.
+pub const MISPLACED_ATTRIBUTE: &str = "misplaced-attribute";
+
+/// Ocean's attributes the build reads on a class.
+const CLASS_ATTRIBUTES: [&str; 3] = [ROUTE_ATTRIBUTE, BINDS_ATTRIBUTE, REQUEST_SCOPED_ATTRIBUTE];
+
+/// `Ocean\Routing\Route` as `Route`.
+fn short_name(name: &str) -> &str {
+    name.rsplit('\\').next().unwrap_or(name)
 }
 
 #[derive(Debug)]
@@ -139,7 +266,7 @@ impl ClassDeclarationHook for Hook {
             .map(|interface| declared_name(codebase, interface.as_bytes()))
             .collect();
         interfaces.sort();
-        let raw = Raw {
+        self.0.push_class(Raw {
             name: text(name),
             span: metadata.name_span.unwrap_or(metadata.span),
             is_final: metadata.flags.is_final(),
@@ -149,12 +276,94 @@ impl ClassDeclarationHook for Hook {
             attributes: metadata.attributes.clone(),
             constructor: method(codebase, name, b"__construct"),
             invoke: method(codebase, name, b"__invoke"),
-        };
+        });
+        self.0.env_on_methods(codebase, metadata, true);
+        Ok(())
+    }
+}
+
+impl InterfaceDeclarationHook for Hook {
+    fn on_enter_interface(
+        &self,
+        _interface: &Interface<'_>,
+        metadata: &ClassLikeMetadata,
+        context: &mut HookContext<'_, '_>,
+    ) -> HookResult<()> {
         self.0
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(raw);
+            .class_like(context.codebase(), metadata, "an interface");
+        Ok(())
+    }
+}
+
+impl TraitDeclarationHook for Hook {
+    fn on_enter_trait(
+        &self,
+        _trait_: &Trait<'_>,
+        metadata: &ClassLikeMetadata,
+        context: &mut HookContext<'_, '_>,
+    ) -> HookResult<()> {
+        // A trait's constructor is read where a class uses it.
+        for attribute in &metadata.attributes {
+            if let Some(name) = CLASS_ATTRIBUTES.iter().find(|name| is(attribute, name)) {
+                self.0.misplace(attribute.span, short_name(name), "a trait");
+            }
+        }
+        self.0.env_on_methods(context.codebase(), metadata, true);
+        Ok(())
+    }
+}
+
+impl EnumDeclarationHook for Hook {
+    fn on_enter_enum(
+        &self,
+        _enum_: &Enum<'_>,
+        metadata: &ClassLikeMetadata,
+        context: &mut HookContext<'_, '_>,
+    ) -> HookResult<()> {
+        self.0.class_like(context.codebase(), metadata, "an enum");
+        Ok(())
+    }
+}
+
+impl FunctionDeclarationHook for Hook {
+    fn on_enter_function(
+        &self,
+        _function: &Function<'_>,
+        metadata: &FunctionLikeMetadata,
+        _context: &mut HookContext<'_, '_>,
+    ) -> HookResult<()> {
+        self.0.env_on_parameters(metadata, "a function parameter");
+        Ok(())
+    }
+}
+
+impl ExpressionHook for Hook {
+    fn after_expression(
+        &self,
+        expression: &Expression<'_>,
+        context: &mut HookContext<'_, '_>,
+    ) -> HookResult<()> {
+        if matches!(
+            expression,
+            Expression::Closure(_) | Expression::ArrowFunction(_)
+        ) {
+            if let Some(closure) = context.get_closure_metadata(expression) {
+                self.0.env_on_parameters(closure, "a closure parameter");
+            }
+            return Ok(());
+        }
+        if !matches!(expression, Expression::AnonymousClass(_)) {
+            return Ok(());
+        }
+        let codebase = context.codebase();
+        let span = expression.span();
+        if let Some(metadata) = codebase
+            .class_likes
+            .values()
+            .find(|class| class.span == span)
+        {
+            self.0.class_like(codebase, metadata, "an anonymous class");
+        }
         Ok(())
     }
 }
@@ -164,8 +373,8 @@ fn method(codebase: &CodebaseMetadata, class: &[u8], name: &[u8]) -> Option<RawM
     let declaring = codebase.get_declaring_method_class(class, name)?;
     let function: &FunctionLikeMetadata = codebase.get_method(declaring.as_bytes(), name)?;
     let method = function.method_metadata.as_ref();
+    let declared_in = declared_name(codebase, declaring.as_bytes());
     Some(RawMethod {
-        declared_in: declared_name(codebase, declaring.as_bytes()),
         is_public: method.is_none_or(|method| method.visibility == Visibility::Public),
         is_static: method.is_some_and(|method| method.is_static),
         is_abstract: method.is_some_and(|method| method.is_abstract),
@@ -173,13 +382,17 @@ fn method(codebase: &CodebaseMetadata, class: &[u8], name: &[u8]) -> Option<RawM
         parameters: function
             .parameters
             .iter()
-            .map(|parameter| raw_parameter(codebase, parameter))
+            .map(|parameter| raw_parameter(codebase, &declared_in, parameter))
             .collect(),
+        declared_in,
     })
 }
 
+/// `parameter` of a method `declared_in` that class: `parent` is its
+/// parent, as PHP reads it there.
 fn raw_parameter(
     codebase: &CodebaseMetadata,
+    declared_in: &str,
     parameter: &FunctionLikeParameterMetadata,
 ) -> RawParameter {
     let name = text(parameter.get_name().0.as_bytes());
@@ -191,8 +404,14 @@ fn raw_parameter(
                 let union = &declared.type_union;
                 // A declared class is a named object; one the analysis
                 // found no declaration of stays a reference to its name.
+                // `Foo&Bar` or `Foo<T>` is not one name: it stays as
+                // written.
                 let named = match union.is_single().then(|| union.get_single()) {
-                    Some(TAtomic::Object(TObject::Named(object))) if !object.is_static => {
+                    Some(TAtomic::Object(TObject::Named(object)))
+                        if !object.is_static
+                            && object.intersection_types.is_none()
+                            && object.type_parameters.is_none() =>
+                    {
                         Some(object.name)
                     }
                     Some(
@@ -205,6 +424,12 @@ fn raw_parameter(
                         }),
                     ) => Some(*name),
                     _ => None,
+                };
+                let named = match named {
+                    Some(name) if name.as_bytes().eq_ignore_ascii_case(b"parent") => codebase
+                        .get_class_like(declared_in.as_bytes())
+                        .and_then(|class| class.direct_parent_class),
+                    other => other,
                 };
                 if let Some(named) = named {
                     let found = codebase.get_class_like_by_name(named);

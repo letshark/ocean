@@ -9,6 +9,12 @@
 //! interface, ...) is the build's decision. An attribute argument is kept
 //! only when it is written as a literal, as for `#[Allow]`: a constant
 //! could mean anything at run time, and the build reads the source.
+//! Ocean's attributes where the build does not read them are not in the
+//! model: the analysis reports each as a `misplaced-attribute` error.
+//!
+//! The model is only as sound as the code: a class with a syntax error or
+//! declared twice is still in it, so the build reads it only when the
+//! analysis reports no error.
 
 use crate::Range;
 
@@ -144,7 +150,9 @@ pub enum Type {
         /// Whether it is declared in the checked paths, not in an include.
         in_application: bool,
     },
-    /// Anything else (`?int`, `int|string`, `array`, ...), as written.
+    /// Anything else (`?int`, `int|string`, `Foo&Bar`, `array`, ...), as
+    /// written. `self` is its class and `parent` its declaring class's
+    /// parent, as named types.
     Other(String),
 }
 
@@ -155,6 +163,7 @@ pub enum Kind {
     Interface,
     Enum,
     Trait,
-    /// Declared nowhere the analysis read: the analysis reports it too.
+    /// Declared nowhere the analysis read. The analysis usually reports
+    /// the name too, but not always, so the build refuses it itself.
     Unknown,
 }

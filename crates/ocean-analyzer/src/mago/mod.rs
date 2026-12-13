@@ -151,6 +151,7 @@ fn check(workspace: &Path, project: &Project, tool: Tool) -> Result<Analysis, Ch
             issues.retain(|issue| !rules::repeats(issue, &ocean));
             issues.extend(rules::resolve(ocean, &database.read_only()));
             issues.extend(pragmas);
+            issues.extend(collector.misplaced());
             (database, issues)
         }
         Tool::Lint => {

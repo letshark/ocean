@@ -89,7 +89,9 @@ Ocean's lints:
 
 Every report at error level is always an error: Mago's errors (syntax,
 types, undefined names, wrong arguments, ...), and Ocean's
-`invalid-allow` and `comment-pragma`. Reports at warning, help or note
+`invalid-allow`, `comment-pragma` and `misplaced-attribute` (`#[Route]`,
+`#[Binds]` or `#[RequestScoped]` on anything but a class, `#[Env]` on
+anything but a constructor parameter). Reports at warning, help or note
 level, Ocean's lints among them, follow `ocean.toml`, and by default
 they are errors too:
 

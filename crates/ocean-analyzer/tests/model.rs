@@ -250,7 +250,12 @@ abstract class Base
 #[RequestScoped]
 final class Edge extends Base implements Narrow
 {
-    public static function __invoke(?int $a, int|string $b, $c, Base $d, Missing $e, string ...$rest): void {}
+    public static function __invoke(?int $a, int|string $b, $c, Base $d, Missing $e, Narrow&Port $f, string ...$rest): void {}
+}
+
+final class Child extends Base
+{
+    public function __construct(parent $base, self $same) {}
 }
 
 final readonly class Envs
@@ -280,6 +285,8 @@ fn every_form_of_an_attribute_and_a_signature_is_told_apart() {
         [
             "App\\Base abstract\n  \
              new(count: int = default)",
+            "App\\Child final\n  \
+             new(base: App\\Base (class, app), same: App\\Child (class, app))",
             // An alias is the attribute; a constant, a missing argument or
             // a string for a class name is not a literal value.
             "App\\Edge final implements App\\Narrow, App\\Port request-scoped\n  \
@@ -289,7 +296,7 @@ fn every_form_of_an_attribute_and_a_signature_is_told_apart() {
              binds App\\Narrow\n  \
              binds <not literal>\n  \
              new(count: int = default) in App\\Base\n  \
-             invoke(a: other ?int, b: other int|string, c: -, d: App\\Base (class, app), e: App\\Missing (unknown), rest: string...) static",
+             invoke(a: other ?int, b: other int|string, c: -, d: App\\Base (class, app), e: App\\Missing (unknown), f: other Narrow&Port, rest: string...) static",
             "App\\Envs final readonly\n  \
              new(named: string #[Env NAMED], constant: string #[Env <not literal>], concatenated: string #[Env <not literal>], &reference: int) not public",
         ]
@@ -297,7 +304,7 @@ fn every_form_of_an_attribute_and_a_signature_is_told_apart() {
 
     // A missing argument is placed at its attribute; one that is not a
     // literal, at what is written.
-    let edge = &analysis.classes[1];
+    let edge = class(&analysis, "App\\Edge");
     assert_eq!(edge.routes[2].path.place(), &edge.routes[2].place);
     let not_literal = edge.routes[1].path.place();
     assert_eq!(
@@ -307,5 +314,112 @@ fn every_form_of_an_attribute_and_a_signature_is_told_apart() {
             not_literal.range.column
         ),
         ("src/Edges.php", 25, 20)
+    );
+}
+
+/// Ocean's attributes where PHP accepts them and the build does not read
+/// them.
+const MISPLACED: &str = r"<?php
+
+declare(strict_types=1);
+
+namespace App;
+
+use Ocean\Di\Binds;
+use Ocean\Di\Env;
+use Ocean\Di\RequestScoped;
+use Ocean\Routing\Route;
+
+#[Route('GET', '/enum')]
+enum Status
+{
+    case On;
+}
+
+#[Binds(Port::class)]
+interface Port
+{
+    public function take(#[Env('IN_INTERFACE')] string $value): void;
+}
+
+#[RequestScoped]
+trait Shared {}
+
+final class Uses
+{
+    public function __construct(#[Env('READ')] private string $read) {}
+
+    public function other(#[Env('ON_METHOD')] string $value): string
+    {
+        return $value . $this->read;
+    }
+}
+
+function helper(#[Env('ON_FUNCTION')] string $value): string
+{
+    return $value;
+}
+
+function make(): object
+{
+    return new #[Route('GET', '/anonymous')] class {};
+}
+
+function callbacks(): array
+{
+    return [
+        static fn(#[Env('ON_ARROW')] string $value): string => $value,
+        static function (#[Env('ON_CLOSURE')] string $value): string {
+            return $value;
+        },
+    ];
+}
+";
+
+#[test]
+fn an_attribute_the_build_does_not_read_is_an_error() {
+    let workspace = std::env::temp_dir().join(format!("ocean-misplaced-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&workspace);
+    std::fs::create_dir_all(workspace.join("src")).expect("a directory");
+    std::fs::write(workspace.join("src/Misplaced.php"), MISPLACED).expect("a file");
+    let ocean: PathBuf = repository().join("src");
+    let analysis = analyze(&workspace, vec![ocean.to_string_lossy().into_owned()]);
+    let _ = std::fs::remove_dir_all(&workspace);
+
+    let misplaced: Vec<(u32, String)> = analysis
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code.as_deref() == Some("misplaced-attribute"))
+        .map(|diagnostic| (diagnostic.range.line, diagnostic.message.clone()))
+        .collect();
+    let expected = [
+        (12, "`#[Route]` on an enum is not read."),
+        (18, "`#[Binds]` on an interface is not read."),
+        (21, "`#[Env]` on a method parameter is not read."),
+        (24, "`#[RequestScoped]` on a trait is not read."),
+        (31, "`#[Env]` on a method parameter is not read."),
+        (37, "`#[Env]` on a function parameter is not read."),
+        (44, "`#[Route]` on an anonymous class is not read."),
+        (50, "`#[Env]` on a closure parameter is not read."),
+        (51, "`#[Env]` on a closure parameter is not read."),
+    ];
+    assert_eq!(
+        misplaced,
+        expected
+            .iter()
+            .map(|(line, message)| (*line, (*message).to_owned()))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        analysis
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code.as_deref() == Some("misplaced-attribute"))
+            .all(|diagnostic| diagnostic.severity == ocean_analyzer::Severity::Error)
+    );
+    // The constructor's #[Env] is read, and only the class is a class.
+    assert_eq!(
+        analysis.classes.iter().map(summary).collect::<Vec<_>>(),
+        ["App\\Uses final\n  new(read: string #[Env READ])"]
     );
 }

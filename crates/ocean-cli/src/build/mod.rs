@@ -12,6 +12,7 @@
 //! reflection, no lookup by name, every argument passed by name. It
 //! passes the check, but for Mago's size rules ([`SIZE_RULES`]).
 
+pub mod command;
 mod graph;
 mod php;
 mod routes;

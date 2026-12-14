@@ -1,12 +1,13 @@
 //! An application end to end: `tests/apps/hello`, Actions with `#[Route]`
-//! and an order slice in Action-Domain-Responder form, served from its
-//! artifact (`tests/apps/hello/artifact`, what `sea build`'s compiler
-//! writes) with the manifest written from the same route list. The
+//! and an order slice in Action-Domain-Responder form, served from the
+//! artifact `sea build` wrote (`tests/apps/hello/artifact`; `sea`'s build
+//! tests hold it equal to what `sea build` writes, byte for byte). The
 //! runtime matches the route, PHP takes the Action of that route id from
 //! the compiled container (booted from the environment at worker start)
 //! and calls it with typed parameters (and the Request, for an Action that
 //! asks), and the Responder's answer goes back. Needs `php` on the PATH
-//! and the Composer autoloader at the repository root.
+//! and the Composer autoloader at the repository root, which the app's
+//! own `vendor/autoload.php` loads.
 
 mod common;
 
@@ -16,32 +17,8 @@ use common::{Artifact, BIN, Runtime, find, get, logged, read_reply, send_body};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-/// The table `sea build` compiles from the attributes (by Action, then
-/// attribute), in the order of `tests/apps/hello/artifact/Routes.php`;
-/// `sea`'s build tests hold the two equal.
-const ROUTES: &[(&str, &str, &str)] = &[
-    ("GET", "/hello", "Ocean\\TestApps\\Hello\\Hello"),
-    (
-        "POST",
-        "/orders",
-        "Ocean\\TestApps\\Hello\\Orders\\PlaceOrder\\PlaceOrderAction",
-    ),
-    (
-        "GET",
-        "/orders/{id:int}",
-        "Ocean\\TestApps\\Hello\\Orders\\ShowOrder\\ShowOrderAction",
-    ),
-    (
-        "GET",
-        "/o/{id:int}",
-        "Ocean\\TestApps\\Hello\\Orders\\ShowOrder\\ShowOrderAction",
-    ),
-    (
-        "GET",
-        "/tags/{tag}/{page:int}",
-        "Ocean\\TestApps\\Hello\\Tags\\ShowTagPage",
-    ),
-];
+/// Where `sea build` wrote the hello app's artifact.
+const BUILT: &str = "tests/apps/hello/artifact";
 
 /// The environment the hello app's `#[Env]` parameters read.
 const ENV: &[(&str, &str)] = &[("HELLO_GREETING", "Hello"), ("HELLO_MAX_QUANTITY", "100")];
@@ -60,12 +37,8 @@ fn command(artifact: &Artifact, env: &[(&str, &str)]) -> Command {
     command
 }
 
-fn artifact(build: &str) -> Artifact {
-    Artifact::for_app("tests/apps/hello/artifact/worker.php", build, ROUTES)
-}
-
 async fn start() -> Runtime {
-    let artifact = artifact("hello-1");
+    let artifact = Artifact::built(BUILT);
     Runtime::spawn(command(&artifact, ENV), artifact).await
 }
 
@@ -159,10 +132,23 @@ async fn actions_answer_their_routes_with_typed_parameters() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_app_refuses_to_serve_another_build() {
-    let artifact = artifact("hello-2");
+    // The built worker script and route table, under a manifest that names
+    // another build.
+    let built =
+        ocean_artifact::Artifact::load(Artifact::built(BUILT).dir.clone()).expect("the artifact");
+    let routes: Vec<(&str, &str, &str)> = built
+        .manifest()
+        .routes
+        .iter()
+        .map(|route| (route.method(), route.path(), route.action()))
+        .collect();
+    let artifact = Artifact::for_app(&format!("{BUILT}/worker.php"), "another", &routes);
     let stderr = failed_start(command(&artifact, ENV)).await;
     assert!(
-        stderr.contains("it loaded build hello-1, the runtime serves build hello-2"),
+        stderr.contains(&format!(
+            "it loaded build {}, the runtime serves build another",
+            built.manifest().build
+        )),
         "{stderr}"
     );
 }
@@ -188,7 +174,7 @@ async fn a_worker_without_its_environment_does_not_boot() {
         // Both at once: one start names both.
         (&[], &[NO_GREETING, NO_MAX]),
     ] {
-        let artifact = artifact("hello-1");
+        let artifact = Artifact::built(BUILT);
         let stderr = failed_start(command(&artifact, env)).await;
         for line in why {
             let said = find(&stderr, line);

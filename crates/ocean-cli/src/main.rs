@@ -3,10 +3,6 @@
 
 use std::process::ExitCode;
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the sea build command (plan step 14c) calls it")
-)]
 mod build;
 mod check;
 mod config;
@@ -19,7 +15,11 @@ mod report;
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn usage() -> String {
-    format!("usage: sea --version\n       {}", check::USAGE)
+    format!(
+        "usage: sea --version\n       {}\n       {}",
+        build::command::USAGE,
+        check::USAGE
+    )
 }
 
 fn main() -> ExitCode {
@@ -33,6 +33,7 @@ fn main() -> ExitCode {
             println!("{}", usage());
             ExitCode::SUCCESS
         }
+        [command, rest @ ..] if command == "build" => ExitCode::from(build::command::main(rest)),
         [command, rest @ ..] if command == "check" => ExitCode::from(check::main(rest)),
         _ => {
             eprintln!("{}", usage());

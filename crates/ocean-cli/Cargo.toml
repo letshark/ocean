@@ -24,6 +24,8 @@ toml = { version = "1.2", default-features = false, features = ["parse", "serde"
 serde_json = "1"
 # The global allocator the `mago` CLI uses (ADR-0008).
 mimalloc = "0.1"
+# The build id (plan step 14); already in the tree through Mago.
+blake3 = "1.8"
 
 [lints]
 workspace = true

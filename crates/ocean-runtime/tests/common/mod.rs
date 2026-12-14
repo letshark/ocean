@@ -22,12 +22,25 @@ pub const BIN: &str = env!("CARGO_BIN_EXE_ocean-runtime");
 /// when no artifact sets `$build` (the pool tests start them directly).
 pub const TEST_BUILD: &str = "test";
 
-/// An artifact in a fresh temporary directory, removed on drop.
+/// An artifact in a fresh temporary directory, removed on drop, or one
+/// `sea build` wrote into the repository, left where it is.
 pub struct Artifact {
     pub dir: PathBuf,
+    owned: bool,
 }
 
 impl Artifact {
+    /// The artifact `sea build` wrote to `dir`, relative to the repository
+    /// root: served where it is, and never removed.
+    pub fn built(dir: &str) -> Self {
+        Self {
+            dir: Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(dir),
+            owned: false,
+        }
+    }
+
     /// An empty directory, for a test to write its own manifest into.
     pub fn empty() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -38,7 +51,7 @@ impl Artifact {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a temporary directory");
-        Self { dir }
+        Self { dir, owned: true }
     }
 
     /// An artifact whose worker script, `worker.php`, runs `fixture` from
@@ -119,7 +132,9 @@ impl Artifact {
 
 impl Drop for Artifact {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if self.owned {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 

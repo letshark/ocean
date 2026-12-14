@@ -8,7 +8,7 @@ declare(strict_types=1);
 // Missing or malformed variables stop the worker here, each with a line
 // the runtime logs as an error, before it reports ready.
 
-require __DIR__ . '/../../../../vendor/autoload.php';
+require __DIR__ . '/../vendor/autoload.php';
 require __DIR__ . '/Container.php';
 require __DIR__ . '/Routes.php';
 

@@ -21,8 +21,10 @@ fn help_prints_the_usage() {
         assert!(out.status.success(), "{flag}: {:?}", out.status);
         assert!(out.stderr.is_empty(), "{flag}");
         assert!(
-            String::from_utf8_lossy(&out.stdout)
-                .starts_with("usage: sea --version\n       sea check "),
+            String::from_utf8_lossy(&out.stdout).starts_with(
+                "usage: sea --version\n       sea build [--out DIR] \
+                 [--profile dev] [--include PATH]...\n       sea check "
+            ),
             "{flag}"
         );
     }

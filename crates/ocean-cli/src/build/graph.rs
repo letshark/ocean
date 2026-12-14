@@ -78,7 +78,7 @@ impl Graph {
             problems,
         };
         for entry in table {
-            if let Some(node) = resolver.node(&entry.action, None)
+            if let Some(node) = resolver.node(&entry.action, None, None)
                 && !resolver.graph.actions.contains(&node)
             {
                 resolver.graph.actions.push(node);
@@ -258,22 +258,24 @@ struct Resolver<'a, 'p> {
     graph: Graph,
     /// Each class resolved, or `None` when it cannot be built.
     index: HashMap<String, Option<usize>>,
-    /// The classes being resolved, to find a cycle.
-    stack: Vec<String>,
+    /// The classes being resolved, to find a cycle, each with the
+    /// interface it was asked for as, if any.
+    stack: Vec<(String, Option<String>)>,
     /// Each variable's index in `graph.envs` and where it was first read.
     envs: HashMap<String, (usize, Place)>,
     problems: &'p mut Vec<Problem>,
 }
 
 impl Resolver<'_, '_> {
-    /// The node of the application class `name`, asked for at `from`.
-    fn node(&mut self, name: &str, from: Option<&Place>) -> Option<usize> {
+    /// The node of the application class `name`, asked for at `from`, as
+    /// the interface `via` when it binds the one asked for.
+    fn node(&mut self, name: &str, from: Option<&Place>, via: Option<&str>) -> Option<usize> {
         let class = *self.classes.get(name)?;
         if class.is_abstract {
             // Told to each class that needs it, where it does: that is what
             // to change.
             let message = match self.stack.last() {
-                Some(needer) => {
+                Some((needer, _)) => {
                     format!("`{needer}` needs `{name}`, which is abstract and cannot be built.")
                 }
                 None => format!("`{name}` is abstract and cannot be built."),
@@ -290,12 +292,25 @@ impl Resolver<'_, '_> {
         if let Some(done) = self.index.get(name) {
             return *done;
         }
-        if let Some(start) = self.stack.iter().position(|on| on == name) {
-            let cycle = self.stack[start..].join(" -> ");
+        if let Some(start) = self.stack.iter().position(|(on, _)| on == name) {
+            // Each step as it was asked for: a class bound to an interface
+            // names the interface too, which is what its needer wrote.
+            let step = |class: &str, via: Option<&str>| match via {
+                Some(interface) => format!("{class} (as {interface})"),
+                None => class.to_owned(),
+            };
+            let cycle: Vec<String> = std::iter::once(name.to_owned())
+                .chain(
+                    self.stack[start + 1..]
+                        .iter()
+                        .map(|(class, via)| step(class, via.as_deref())),
+                )
+                .chain(std::iter::once(step(name, via)))
+                .collect();
             let mut problem = Problem::new(
                 "dependency-cycle",
                 &class.place,
-                format!("`{name}` needs itself: {cycle} -> {name}."),
+                format!("`{name}` needs itself: {}.", cycle.join(" -> ")),
             )
             .help("Break the cycle: a class cannot be built before what it needs.");
             if let Some(from) = from {
@@ -304,7 +319,7 @@ impl Resolver<'_, '_> {
             self.problems.push(problem);
             return None;
         }
-        self.stack.push(name.to_owned());
+        self.stack.push((name.to_owned(), via.map(str::to_owned)));
         let node = self.build(class);
         self.stack.pop();
         self.index.insert(name.to_owned(), node);
@@ -395,7 +410,7 @@ impl Resolver<'_, '_> {
                 .map(|class| class.name.clone())
             {
                 Some(binder) => self
-                    .node(&binder, Some(place))
+                    .node(&binder, Some(place), Some(name))
                     .map(|node| Some(Need::Service(node)))
                     .ok_or(()),
                 None if parameter.has_default => Ok(None),
@@ -419,7 +434,7 @@ impl Resolver<'_, '_> {
                 kind: Kind::Class,
                 in_application: true,
             } => self
-                .node(name, Some(place))
+                .node(name, Some(place), None)
                 .map(|node| Some(Need::Service(node)))
                 .ok_or(()),
             _ if parameter.has_default => Ok(None),

@@ -52,11 +52,12 @@ docker build --build-context phpunit=DIR -f docker/ci.Dockerfile .
 
 ## Static analysis: `sea check`
 
-Until releases ship binaries, build `sea` from this repository (Rust
-1.99.1, as pinned):
+Until releases ship binaries, build `sea` and the runtime from this
+repository (Rust 1.99.1, as pinned; the runtime needs Linux or macOS):
 
 ```sh
 cargo build --release -p ocean-cli     # target/release/sea
+cargo build --release -p ocean-runtime # target/release/ocean-runtime
 ```
 
 `sea check`, run from an application's root, checks `src/` (or the
@@ -135,6 +136,45 @@ class's methods; a closure needs its own. Its lint is written as a
 string literal. There is no baseline, and Mago's comment pragmas
 (`@mago-ignore`, `@mago-expect`) are not read: each is reported as a
 `comment-pragma` error, and what it names is reported as usual.
+
+## Building an application: `sea build`
+
+`sea build`, run from an application's root, checks it, compiles its
+routes and services, and writes the artifact the runtime serves:
+
+```sh
+sea build [--out DIR] [--profile dev] [--include PATH]...
+ocean-runtime --artifact=build
+```
+
+The layout is a convention, with no setting for it: the classes in
+`src/`, Composer's autoloader at `vendor/autoload.php`, the artifact in
+`build/` (or `--out`). `vendor/` and `--include` paths are read for
+declarations only, as for `sea check`.
+
+Nothing is written unless all of these pass:
+
+1. `src/` is checked as `sea check` checks it, with the same levels
+   (`--profile`). Warnings are printed and the build goes on.
+2. The compiler reads the `#[Route]`, `#[Binds]`, `#[RequestScoped]` and
+   `#[Env]` attributes and the constructors. What it cannot compile
+   exactly is an error placed in the source, such as an unbound
+   interface, a dependency cycle or two routes for the same requests.
+3. The generated PHP (`Container.php`, `Routes.php`, `worker.php`, in
+   the namespace `OceanBuild`) is checked too. Every report is an error,
+   except Mago's size rules (`too-many-methods`,
+   `excessive-parameter-list`, ...): the generated classes grow with the
+   application.
+
+The manifest, `manifest.json`, is written last, and the new artifact
+then takes the old one's place. A directory that exists is replaced
+only when it is an artifact or empty. The build id is the first 16 hex
+characters of the blake3 hash of the route table and the generated
+PHP: two builds share an id only when they wrote the same, and the
+runtime refuses a worker that loaded another build. `sea build` exits 0
+when it wrote the artifact, 1 when the application did not pass, and 2
+when the build cannot run. `tests/apps/hello` is an application and
+the artifact `sea build` writes for it.
 
 ## Platforms
 

@@ -18,6 +18,7 @@ use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
+use ocean_analyzer::levels::Levels;
 use ocean_analyzer::{Analyzer, Diagnostic, Project, Tool};
 
 use crate::config::Config;
@@ -90,14 +91,7 @@ pub struct Failure(pub String);
 /// [`Failure`] when `ocean.toml` is not valid, a path does not exist, or
 /// the analysis cannot run.
 pub fn run(options: &Options, root: &Path) -> Result<Vec<Reported>, Failure> {
-    let config = match std::fs::read_to_string(root.join("ocean.toml")) {
-        Ok(text) => Config::parse(&text).map_err(|error| Failure(error.to_string()))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Config::default(),
-        Err(error) => return Err(Failure(format!("cannot read ocean.toml: {error}"))),
-    };
-    let levels = config
-        .levels(options.profile.as_deref())
-        .map_err(|error| Failure(error.to_string()))?;
+    let levels = levels(root, options.profile.as_deref())?;
     let project = project(root, &options.paths, &options.includes)?;
 
     let analyzer = Analyzer::new(options.threads).map_err(|error| Failure(error.to_string()))?;
@@ -109,6 +103,30 @@ pub fn run(options: &Options, root: &Path) -> Result<Vec<Reported>, Failure> {
                 .map_err(|error| Failure(error.to_string()))?,
         );
     }
+    Ok(reported(&levels, diagnostics))
+}
+
+/// The lint levels of the application at `root`, from its `ocean.toml`
+/// (none: every default), under `profile`.
+///
+/// # Errors
+///
+/// [`Failure`] when `ocean.toml` cannot be read or is not valid, or the
+/// profile is unknown.
+pub fn levels(root: &Path, profile: Option<&str>) -> Result<Levels, Failure> {
+    let config = match std::fs::read_to_string(root.join("ocean.toml")) {
+        Ok(text) => Config::parse(&text).map_err(|error| Failure(error.to_string()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Config::default(),
+        Err(error) => return Err(Failure(format!("cannot read ocean.toml: {error}"))),
+    };
+    config
+        .levels(profile)
+        .map_err(|error| Failure(error.to_string()))
+}
+
+/// `diagnostics` as `levels` report them, in order (file, place, code,
+/// message); those a level allows are left out.
+pub fn reported(levels: &Levels, diagnostics: Vec<Diagnostic>) -> Vec<Reported> {
     let mut reported: Vec<Reported> = diagnostics
         .into_iter()
         .filter_map(|diagnostic| Some((levels.outcome(&diagnostic)?, diagnostic)))
@@ -116,7 +134,7 @@ pub fn run(options: &Options, root: &Path) -> Result<Vec<Reported>, Failure> {
     reported.sort_by(|(_, a), (_, b)| {
         (&a.file, a.range, &a.code, &a.message).cmp(&(&b.file, b.range, &b.code, &b.message))
     });
-    Ok(reported)
+    reported
 }
 
 /// The project Mago reads: `paths` checked, `includes` and `vendor` read
@@ -130,7 +148,7 @@ pub fn run(options: &Options, root: &Path) -> Result<Vec<Reported>, Failure> {
 /// inside it; a checked path that holds it, such as `.`, is checked
 /// around it. Each checked path must hold a PHP file, and a file named
 /// directly must be one: Mago would read any file named to it.
-fn project(root: &Path, paths: &[String], includes: &[String]) -> Result<Project, Failure> {
+pub fn project(root: &Path, paths: &[String], includes: &[String]) -> Result<Project, Failure> {
     /// Each of `paths` as written, and as it is on disk.
     fn resolve_all<'a>(
         root: &Path,

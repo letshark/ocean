@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use ocean_analyzer::levels::{known_codes, switched_off};
 use ocean_analyzer::{Analysis, Analyzer, Diagnostic, Lint, Project, Range, Severity, Tool};
 
+use super::command::build_id;
 use super::{Options, Problem, SIZE_RULES, compile, is_size_report};
 
 fn repository() -> PathBuf {
@@ -48,14 +49,22 @@ fn the_hello_app_compiles_to_its_artifact() {
     let hello = repository().join("tests/apps/hello");
     let analysis = analyze(&hello, &["src"], vec!["../../../src".to_owned()]);
     assert_eq!(analysis.diagnostics, []);
-    let output = compile(
-        &analysis.classes,
-        &Options {
-            build: "hello-1".to_owned(),
-            autoload: "../../../../vendor/autoload.php".to_owned(),
-        },
-    )
-    .expect("the hello app compiles");
+    let compiled = |build: &str| {
+        compile(
+            &analysis.classes,
+            &Options {
+                build: build.to_owned(),
+                autoload: "../vendor/autoload.php".to_owned(),
+            },
+        )
+        .expect("the hello app compiles")
+    };
+    // The artifact's id is the hash of what the compiler writes.
+    let artifact = ocean_artifact::Artifact::load(hello.join("artifact")).expect("the artifact");
+    let build = &artifact.manifest().build;
+    assert_eq!(*build, build_id(&compiled("")));
+    let output = compiled(build);
+    assert_eq!(artifact.manifest().routes, output.routes);
     let routes: Vec<(&str, &str, &str)> = output
         .routes
         .iter()
@@ -320,6 +329,43 @@ final readonly class TwoRequests
 ",
     ),
     (
+        "src/Cycle.php",
+        r"<?php
+
+declare(strict_types=1);
+
+namespace App\Cycle;
+
+use Ocean\Di\Binds;
+use Ocean\Http\Response;
+use Ocean\Routing\Route;
+
+interface Pong {}
+
+final readonly class Ping
+{
+    public function __construct(private Pong $pong) {}
+}
+
+#[Binds(Pong::class)]
+final readonly class PongImpl implements Pong
+{
+    public function __construct(private Ping $ping) {}
+}
+
+#[Route('GET', '/ping')]
+final readonly class PingAction
+{
+    public function __construct(private Ping $ping) {}
+
+    public function __invoke(): Response
+    {
+        return Response::text('ping');
+    }
+}
+",
+    ),
+    (
         "src/Generated.php",
         r"<?php
 
@@ -367,6 +413,7 @@ fn what_cannot_be_compiled_is_a_problem_in_the_source() {
         ("src/Actions.php", 67, "invalid-route", "The path \"/typed/{id:int}\" gives a parameter's type."),
         ("src/Actions.php", 76, "invalid-route", "The method \"FETCH\" is not one of GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS."),
         ("src/Actions.php", 94, "duplicate-route", "GET /same/{b} answers the same requests as GET /same/{a} of `App\\First`."),
+        ("src/Cycle.php", 13, "dependency-cycle", "`App\\Cycle\\Ping` needs itself: App\\Cycle\\Ping -> App\\Cycle\\PongImpl (as App\\Cycle\\Pong) -> App\\Cycle\\Ping."),
         ("src/Generated.php", 7, "reserved-namespace", "`OceanBuild\\Container` is in the namespace OceanBuild, where sea build writes its own classes."),
         ("src/Services.php", 18, "invalid-binding", "`App\\NotOther` binds `App\\Other` but does not implement it."),
         ("src/Services.php", 24, "duplicate-binding", "`App\\Port` is bound twice, by `App\\PortOne` and `App\\PortTwo`."),

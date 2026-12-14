@@ -9,7 +9,8 @@
 //! so the build compiles only then (gate 1).
 //!
 //! What it generates is plain PHP that `sea check` can type: no
-//! reflection, no lookup by name, every argument passed by name.
+//! reflection, no lookup by name, every argument passed by name. It
+//! passes the check, but for Mago's size rules ([`SIZE_RULES`]).
 
 mod graph;
 mod php;
@@ -18,10 +19,37 @@ mod routes;
 mod tests;
 
 use ocean_analyzer::model::{Class, Place};
+use ocean_analyzer::{Diagnostic, Tool};
 use ocean_artifact::Route;
 
 /// The namespace of the generated classes, one for every application.
 pub const NAMESPACE: &str = "OceanBuild";
+
+/// Mago's size rules, which the check of the generated PHP passes over.
+/// The generated classes grow with the application, a member for each
+/// service and an arm for each Action, and the check is there to find
+/// what the compiler wrote wrong, not how much. Fixed by Ocean, not by
+/// `ocean.toml`. Sorted.
+pub const SIZE_RULES: [&str; 8] = [
+    "cyclomatic-complexity",
+    "excessive-nesting",
+    "excessive-parameter-list",
+    "halstead",
+    "kan-defect",
+    "too-many-enum-cases",
+    "too-many-methods",
+    "too-many-properties",
+];
+
+/// Whether `diagnostic`, reported on the generated PHP, is one of
+/// [`SIZE_RULES`]: every other report on it fails the build.
+pub fn is_size_report(diagnostic: &Diagnostic) -> bool {
+    diagnostic.tool == Tool::Lint
+        && diagnostic
+            .code
+            .as_deref()
+            .is_some_and(|code| SIZE_RULES.contains(&code))
+}
 
 /// The Request class an Action or a service may ask for.
 const REQUEST: &str = "Ocean\\Http\\Request";

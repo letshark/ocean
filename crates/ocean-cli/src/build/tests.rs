@@ -1,12 +1,14 @@
 //! The compiler on the hello app (its artifact is the expected output,
 //! byte for byte), on an application of everything it must refuse, and on
-//! two whose generated PHP must pass the check as it is (gate 1).
+//! three whose generated PHP must pass the check as it is (gate 1), the
+//! size rules aside.
 
 use std::path::{Path, PathBuf};
 
-use ocean_analyzer::{Analysis, Analyzer, Project, Tool};
+use ocean_analyzer::levels::{known_codes, switched_off};
+use ocean_analyzer::{Analysis, Analyzer, Diagnostic, Lint, Project, Range, Severity, Tool};
 
-use super::{Options, Problem, compile};
+use super::{Options, Problem, SIZE_RULES, compile, is_size_report};
 
 fn repository() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -644,8 +646,12 @@ final readonly class AppContainer
 ];
 
 /// Compiles the application of `files`, then checks what it wrote as
-/// `sea check` would (analysis and lint): each file's name and contents.
-fn generated_and_checked(name: &str, files: &[(&str, &str)]) -> Vec<(&'static str, String)> {
+/// `sea check` would (analysis and lint): each file's name and contents,
+/// and the codes of the size reports the check passed over, sorted.
+fn generated_and_checked(
+    name: &str,
+    files: &[(&str, &str)],
+) -> (Vec<(&'static str, String)>, Vec<String>) {
     let root = application(name, files);
     let analysis = analyze(&root, &["src"], vec![ocean_src()]);
     assert_eq!(analysis.diagnostics, [], "{name}");
@@ -676,18 +682,96 @@ fn generated_and_checked(name: &str, files: &[(&str, &str)]) -> Vec<(&'static st
         );
     }
     let _ = std::fs::remove_dir_all(&root);
+    let (sizes, others): (Vec<_>, Vec<_>) = diagnostics.into_iter().partition(is_size_report);
     let written: String = output
         .files
         .iter()
         .map(|(_, contents)| contents.as_str())
         .collect();
-    assert_eq!(diagnostics, [], "{name}:\n{written}");
-    output.files
+    assert_eq!(others, [], "{name}:\n{written}");
+    let mut sizes: Vec<String> = sizes
+        .into_iter()
+        .filter_map(|diagnostic| diagnostic.code)
+        .collect();
+    sizes.sort_unstable();
+    sizes.dedup();
+    (output.files, sizes)
+}
+
+#[test]
+fn the_size_rules_are_lint_rules_that_run() {
+    let mut sorted = SIZE_RULES;
+    sorted.sort_unstable();
+    assert_eq!(sorted, SIZE_RULES);
+    let known = known_codes();
+    for code in SIZE_RULES {
+        assert!(known.contains(&code), "{code} is not reported");
+        assert!(!switched_off().contains(&code), "{code} is off");
+        assert!(
+            !Lint::ALL.iter().any(|lint| lint.code() == code),
+            "{code} is Ocean's"
+        );
+    }
+}
+
+#[test]
+fn only_a_size_rule_of_the_linter_is_passed_over() {
+    let report = |tool, code: Option<&str>| Diagnostic {
+        tool,
+        severity: Severity::Error,
+        code: code.map(str::to_owned),
+        message: String::new(),
+        file: "build/Container.php".to_owned(),
+        range: Range::default(),
+        labels: Vec::new(),
+        help: None,
+        notes: Vec::new(),
+    };
+    assert!(is_size_report(&report(
+        Tool::Lint,
+        Some("too-many-methods")
+    )));
+    assert!(is_size_report(&report(Tool::Lint, Some("halstead"))));
+    assert!(!is_size_report(&report(Tool::Lint, Some("no-else-clause"))));
+    assert!(!is_size_report(&report(Tool::Lint, None)));
+    assert!(!is_size_report(&report(
+        Tool::Analyze,
+        Some("too-many-methods")
+    )));
+}
+
+/// An application of `count` worker-scoped Actions and as many
+/// request-scoped ones: a Container with a constructor parameter for each
+/// of the first and a method for each of the second.
+fn large(count: usize) -> Vec<(String, String)> {
+    let action = |namespace: &str, index: usize, scoped: bool| {
+        let (import, attribute) = if scoped {
+            ("use Ocean\\Di\\RequestScoped;\n", "#[RequestScoped]\n")
+        } else {
+            ("", "")
+        };
+        let path = namespace.to_ascii_lowercase();
+        (
+            format!("src/{namespace}/Action{index}.php"),
+            format!(
+                "<?php\n\ndeclare(strict_types=1);\n\nnamespace App\\{namespace};\n\n{import}use Ocean\\Http\\Response;\nuse Ocean\\Routing\\Route;\n\n{attribute}#[Route('GET', '/{path}/{index}')]\nfinal readonly class Action{index}\n{{\n    public function __invoke(): Response\n    {{\n        return Response::text('{path} {index}');\n    }}\n}}\n"
+            ),
+        )
+    };
+    (0..count)
+        .flat_map(|index| {
+            [
+                action("Worker", index, false),
+                action("Scoped", index, true),
+            ]
+        })
+        .collect()
 }
 
 #[test]
 fn what_the_compiler_writes_passes_the_check() {
-    let files = generated_and_checked("plain", PLAIN);
+    let (files, sizes) = generated_and_checked("plain", PLAIN);
+    assert_eq!(sizes, [] as [String; 0]);
     let container = &files[0].1;
     // The two Actions named Show are told apart, and so is App\Container.
     assert!(
@@ -703,7 +787,7 @@ fn what_the_compiler_writes_passes_the_check() {
         "{container}"
     );
 
-    let files = generated_and_checked("names", NAMES);
+    let (files, _) = generated_and_checked("names", NAMES);
     let (container, routes) = (&files[0].1, &files[1].1);
     for expected in [
         "use App\\Container as AppAppContainer;",
@@ -728,4 +812,17 @@ fn what_the_compiler_writes_passes_the_check() {
     ] {
         assert!(routes.contains(expected), "{expected}\n{routes}");
     }
+}
+
+#[test]
+fn a_large_application_passes_the_check_but_for_its_size() {
+    let files = large(12);
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, contents)| (path.as_str(), contents.as_str()))
+        .collect();
+    let (_, sizes) = generated_and_checked("large", &files);
+    // Twelve constructor parameters and fourteen methods in Container:
+    // what Mago refuses in a class a person writes, and only that.
+    assert_eq!(sizes, ["excessive-parameter-list", "too-many-methods"]);
 }

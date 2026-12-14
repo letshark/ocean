@@ -139,9 +139,16 @@ async fn start_pool(artifact: &Artifact, workers: &WorkerConfig) -> Option<Arc<P
     if workers.max_rss.is_some() && !cfg!(target_os = "linux") {
         warn!("--max-worker-rss is checked on Linux only; it is ignored here");
     }
+    // stdout carries frames only (ADR-0015): an error PHP displays before
+    // the worker script sends its output to stderr (a fatal error while
+    // it loads the application) goes to stderr, and so to the log, too.
     let command = WorkerCommand {
         program: workers.php.clone(),
-        args: vec![artifact.worker_script().as_os_str().to_owned()],
+        args: vec![
+            "-d".into(),
+            "display_errors=stderr".into(),
+            artifact.worker_script().as_os_str().to_owned(),
+        ],
     };
     let options = PoolOptions {
         request_timeout: workers.request_timeout,

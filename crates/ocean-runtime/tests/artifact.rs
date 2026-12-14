@@ -158,6 +158,46 @@ async fn a_relative_artifact_is_found_from_the_working_directory() {
     assert!(success, "{log}");
 }
 
+/// A worker that dies of a PHP error while it loads, before it sends its
+/// output to stderr: PHP's message is logged as the worker's, and the
+/// start fails because the worker exited, not because its stdout held
+/// something that is not a frame.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_that_fails_to_load_is_logged_with_php_s_error() {
+    let artifact = Artifact::running_after("undefined_boot_function();", "test-worker.php");
+    let output = tokio::time::timeout(
+        Duration::from_secs(15),
+        Command::new(BIN)
+            .args(["--listen=127.0.0.1:0", "--workers=1", &artifact.arg()])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("the runtime gives up within 15 s")
+    .expect("the binary runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    let said: Vec<_> = common::events(&stderr)
+        .into_iter()
+        .filter(|event| {
+            event["message"].as_str().is_some_and(|message| {
+                message.contains("Call to undefined function undefined_boot_function()")
+            })
+        })
+        .collect();
+    assert!(!said.is_empty(), "{stderr}");
+    assert!(
+        said.iter().all(|event| event["target"] == "php"),
+        "{stderr}"
+    );
+    let failure = find(&stderr, "cannot start the PHP workers");
+    assert_eq!(failure.len(), 1, "{stderr}");
+    assert_eq!(
+        failure[0]["error"], "PHP worker did not boot: it exited before reporting ready",
+        "{stderr}"
+    );
+}
+
 /// A worker that loaded another build than the artifact's (ADR-0015) is
 /// refused: here the worker script announces "other", the manifest "test".
 #[tokio::test(flavor = "multi_thread")]

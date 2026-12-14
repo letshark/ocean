@@ -176,7 +176,10 @@ midway leaves a `.sea-replacing` marker there, and the next build
 replaces that output too. One build at a time
 writes an output: a second one started meanwhile stops at once (exit 2).
 What a build killed midway left beside the output (`.build.sea-build-*`)
-is removed by the next one.
+is removed by the next one, but for the old artifact it had moved aside
+(`.build.sea-old-*`) while `build/` is missing: that one is moved back
+first, so a build stopped afterwards leaves the artifact the application
+had.
 
 A runtime already serving an artifact that a build replaces keeps
 its workers. A worker it starts afterwards (after a crash, say) loads

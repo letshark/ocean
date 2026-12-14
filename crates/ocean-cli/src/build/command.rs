@@ -30,7 +30,9 @@
 //! One build at a time writes an output: a lock file beside it
 //! (`.<out>.sea-lock`, released when the process ends, however it ends)
 //! holds the others off, and whoever holds it removes what a build killed
-//! midway left beside the output.
+//! midway left beside the output. One thing it moves back instead: the old
+//! artifact a build killed between its two renames had moved aside, while
+//! the output is missing.
 //!
 //! The build id is the first 16 hex characters of the blake3 hash of the
 //! route table and the generated files as they read with the id left
@@ -365,12 +367,17 @@ pub(super) fn build_id(draft: &Output) -> String {
     hasher.finalize().to_hex()[..16].to_owned()
 }
 
-/// A path beside `out`, named after it: `.<out>.<what>`.
-fn beside(out: &Path, what: &str) -> PathBuf {
+/// The name of a path beside `out`, named after it: `.<out>.<what>`.
+fn beside_name(out: &Path, what: &str) -> String {
     let name = out
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    out.with_file_name(format!(".{name}.{what}"))
+    format!(".{name}.{what}")
+}
+
+/// A path beside `out`, named after it: `.<out>.<what>`.
+fn beside(out: &Path, what: &str) -> PathBuf {
+    out.with_file_name(beside_name(out, what))
 }
 
 /// A directory beside `out`, named after it and this process.
@@ -387,7 +394,8 @@ struct Lock {
 }
 
 impl Lock {
-    /// Takes the lock on `out`, then removes what earlier builds that did
+    /// Takes the lock on `out`, moves back an old artifact a build moved
+    /// aside ([`restore`]), then removes what else earlier builds that did
     /// not finish left beside it. `name` is `out` as the user wrote it.
     fn take(out: &Path, name: &str) -> Result<Self, Failure> {
         let path = beside(out, "sea-lock");
@@ -407,20 +415,14 @@ impl Lock {
             }
         }
         let lock = Self { path, _file: file };
-        // Held: whatever is named like this build's own directories is
-        // what a build that did not finish left.
-        let prefixes = [beside(out, "sea-build-"), beside(out, "sea-old-")].map(|path| {
-            path.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-        });
-        let parent = out.parent().unwrap_or(out);
-        let entries = fs::read_dir(parent)
-            .map_err(|error| Failure(format!("cannot read {}: {error}", parent.display())))?;
-        for entry in entries.flatten() {
+        restore(out, name)?;
+        // Held: whatever else is named like this build's own directories
+        // is what a build that did not finish left.
+        let prefixes = [beside_name(out, "sea-build-"), beside_name(out, "sea-old-")];
+        for entry in beside_entries(out)? {
             let file_name = entry.file_name().to_string_lossy().into_owned();
             if prefixes
                 .iter()
-                .flatten()
                 .any(|prefix| file_name.starts_with(prefix.as_str()))
             {
                 // A directory as this build makes them, or anything else
@@ -441,6 +443,56 @@ impl Lock {
     }
 }
 
+/// The entries of the directory `out` is in.
+fn beside_entries(out: &Path) -> Result<Vec<fs::DirEntry>, Failure> {
+    let parent = out.parent().unwrap_or(out);
+    let entries = fs::read_dir(parent)
+        .map_err(|error| Failure(format!("cannot read {}: {error}", parent.display())))?;
+    Ok(entries.flatten().collect())
+}
+
+/// When `out` is missing, moves back the old artifact a build left beside
+/// it (`.<out>.sea-old-*`): one killed after it moved the output aside and
+/// before the new artifact took its place. A build stopped afterwards then
+/// leaves the application with the artifact it had. A directory by that
+/// name that `sea build` would not have moved aside (not empty, not an
+/// artifact) is not moved back; more than one artifact is for the user to
+/// choose from.
+fn restore(out: &Path, name: &str) -> Result<(), Failure> {
+    match fs::symlink_metadata(out) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Ok(()),
+    }
+    let prefix = beside_name(out, "sea-old-");
+    let mut moved: Vec<PathBuf> = beside_entries(out)?
+        .into_iter()
+        .filter(|entry| {
+            entry.file_name().to_string_lossy().starts_with(&prefix)
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && is_replaceable(&entry.path()).unwrap_or(false)
+        })
+        .map(|entry| entry.path())
+        .collect();
+    moved.sort();
+    match moved.as_slice() {
+        [] => Ok(()),
+        [old] => fs::rename(old, out).map_err(|error| {
+            Failure(format!(
+                "cannot move {} back to {name}, where a sea build that did not finish had moved it from: {error}",
+                old.display()
+            ))
+        }),
+        several => Err(Failure(format!(
+            "{name} is missing, and sea builds that did not finish left more than one artifact beside it ({}): move the one to keep to {name}, remove the others, and build again",
+            several
+                .iter()
+                .map(|old| old.file_name().unwrap_or_default().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
+}
+
 impl Drop for Lock {
     fn drop(&mut self) {
         // Removed before the handle closes, so the lock is held until the
@@ -457,6 +509,14 @@ fn is_ocean_manifest(path: &Path) -> bool {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .is_some_and(|manifest| manifest["format"].is_u64() && manifest["ocean"].is_string())
+}
+
+/// Whether `dir` is one `sea build` replaces: empty, an artifact, or one a
+/// build was stopped in the middle of replacing in place.
+fn is_replaceable(dir: &Path) -> std::io::Result<bool> {
+    Ok(fs::read_dir(dir)?.next().is_none()
+        || is_ocean_manifest(&dir.join(MANIFEST_FILE))
+        || dir.join(REPLACING).is_file())
 }
 
 fn text(path: &Path) -> Result<String, Failure> {
@@ -495,17 +555,14 @@ fn replace(out: &Path, partial: &Path, name: &str) -> Result<Option<(PathBuf, St
             return refuse(format!("{name} exists and is not a directory"));
         }
         Ok(_) => {
-            let empty = match fs::read_dir(out) {
-                Ok(mut entries) => entries.next().is_none(),
+            match is_replaceable(out) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return refuse(format!(
+                        "{name} exists and is not an artifact (it has no {MANIFEST_FILE} of Ocean's): sea build replaces only an artifact or an empty directory"
+                    ));
+                }
                 Err(error) => return refuse(format!("cannot read {name}: {error}")),
-            };
-            if !empty
-                && !is_ocean_manifest(&out.join(MANIFEST_FILE))
-                && !out.join(REPLACING).is_file()
-            {
-                return refuse(format!(
-                    "{name} exists and is not an artifact (it has no {MANIFEST_FILE} of Ocean's): sea build replaces only an artifact or an empty directory"
-                ));
             }
             let old = sibling(out, "sea-old");
             match fs::rename(out, &old) {

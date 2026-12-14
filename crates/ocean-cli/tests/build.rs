@@ -410,6 +410,51 @@ fn one_build_at_a_time_and_what_a_killed_one_left_is_removed() {
 }
 
 #[test]
+fn an_artifact_a_killed_build_moved_aside_is_moved_back() {
+    // A build killed between its two renames: build/ moved aside, the new
+    // artifact not in yet. The application does not pass now.
+    let manifest = "{\"format\": 1, \"ocean\": \"0.1.0\", \"build\": \"old\"}";
+    let root = application(
+        "moved-back",
+        &[
+            ("src/Call.php", UNDEFINED),
+            (".build.sea-old-7/manifest.json", manifest),
+            (".build.sea-old-7/Container.php", "old container"),
+            // Not one sea build moves aside: removed, as before.
+            (".build.sea-old-8/notes.txt", "not an artifact"),
+            (".build.sea-build-9/Container.php", "new container"),
+        ],
+    );
+    let (code, _, err) = sea(&root, &[]);
+    let (left, artifact) = (entries(&root), entries(&root.join("build")));
+    let container = read(&root.join("build/Container.php"));
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.ends_with("; nothing was written\n"), "{err}");
+    assert_eq!(left, ["build", "src", "vendor"]);
+    assert_eq!(artifact, ["Container.php", "manifest.json"]);
+    assert_eq!(container, "old container");
+
+    // More than one: the user chooses, and nothing is moved or removed.
+    std::fs::rename(root.join("build"), root.join(".build.sea-old-1")).expect("moved");
+    std::fs::create_dir(root.join(".build.sea-old-2")).expect("a directory");
+    let (code, out, err) = sea(&root, &[]);
+    let left = entries(&root);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(
+        (code, out.as_str(), err.as_str()),
+        (
+            Some(2),
+            "",
+            "sea build: build is missing, and sea builds that did not finish left more than one artifact beside it (.build.sea-old-1, .build.sea-old-2): move the one to keep to build, remove the others, and build again\n"
+        )
+    );
+    assert_eq!(
+        left,
+        [".build.sea-old-1", ".build.sea-old-2", "src", "vendor"]
+    );
+}
+
+#[test]
 fn the_layout_and_the_arguments_are_checked() {
     let hello = [("src/Hello.php", action("Hello", "/hello"))];
     let hello: Vec<(&str, &str)> = hello

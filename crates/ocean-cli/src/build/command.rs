@@ -21,7 +21,8 @@
 //!
 //! The manifest is written into that directory last, and the directory
 //! then takes the output's place: an output that exists is replaced only
-//! when it is an artifact (its `manifest.json` is Ocean's) or empty. Where
+//! when it is an artifact (its `manifest.json` is Ocean's) or empty, and
+//! one that is not is refused before anything else is done. Where
 //! the output cannot be moved (a directory of a lower image layer, under
 //! overlayfs), its files are replaced in place, the manifest last, with a
 //! marker ([`REPLACING`]) in it meanwhile, so a build stopped there leaves
@@ -161,6 +162,9 @@ pub fn run(options: &Options, root: &Path) -> Result<Built, Failure> {
             options.out
         ))
     })?;
+    // Before the lock is taken and leftovers go: an output this build
+    // would refuse at the end is refused now, with nothing changed.
+    check_output(&out, &options.out).map_err(Failure)?;
     let _lock = Lock::take(&out, &options.out)?;
 
     // 1. The source, as sea check checks it.
@@ -539,8 +543,25 @@ fn write_partial(partial: &Path, output: &Output) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Puts `partial` in `out`'s place. An `out` that exists must be an
-/// artifact or empty; it is removed once `partial` is in place, and when
+/// Whether `out` exists, when `sea build` may replace it: missing, or a
+/// directory that [`is_replaceable`]. Otherwise, why not.
+fn check_output(out: &Path, name: &str) -> Result<bool, String> {
+    match fs::symlink_metadata(out) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("cannot read {name}: {error}")),
+        Ok(metadata) if !metadata.is_dir() => Err(format!("{name} exists and is not a directory")),
+        Ok(_) => match is_replaceable(out) {
+            Ok(true) => Ok(true),
+            Ok(false) => Err(format!(
+                "{name} exists and is not an artifact (it has no {MANIFEST_FILE} of Ocean's): sea build replaces only an artifact or an empty directory"
+            )),
+            Err(error) => Err(format!("cannot read {name}: {error}")),
+        },
+    }
+}
+
+/// Puts `partial` in `out`'s place. An `out` that exists must be one
+/// [`check_output`] accepts, as it was before the lock; it is removed once `partial` is in place, and when
 /// that fails, it is returned with why. Where `out` cannot be moved to
 /// another directory, its files are replaced in place.
 fn replace(out: &Path, partial: &Path, name: &str) -> Result<Option<(PathBuf, String)>, Failure> {
@@ -548,22 +569,10 @@ fn replace(out: &Path, partial: &Path, name: &str) -> Result<Option<(PathBuf, St
         let _ = fs::remove_dir_all(partial);
         Err(Failure(reason))
     };
-    let old = match fs::symlink_metadata(out) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return refuse(format!("cannot read {name}: {error}")),
-        Ok(metadata) if !metadata.is_dir() => {
-            return refuse(format!("{name} exists and is not a directory"));
-        }
-        Ok(_) => {
-            match is_replaceable(out) {
-                Ok(true) => {}
-                Ok(false) => {
-                    return refuse(format!(
-                        "{name} exists and is not an artifact (it has no {MANIFEST_FILE} of Ocean's): sea build replaces only an artifact or an empty directory"
-                    ));
-                }
-                Err(error) => return refuse(format!("cannot read {name}: {error}")),
-            }
+    let old = match check_output(out, name) {
+        Err(reason) => return refuse(reason),
+        Ok(false) => None,
+        Ok(true) => {
             let old = sibling(out, "sea-old");
             match fs::rename(out, &old) {
                 Ok(()) => {}

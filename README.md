@@ -169,7 +169,9 @@ Nothing is written unless all of these pass:
 The manifest, `manifest.json`, is written last, and the new artifact
 then takes the old one's place. A directory that exists is replaced
 only when it is empty or an artifact, one whose `manifest.json` is
-Ocean's (a web app's `manifest.json` is not). Where the old artifact
+Ocean's (a web app's `manifest.json` is not); any other output (a file,
+a symlink, a directory of other files) is refused before the build
+changes anything. Where the old artifact
 cannot be moved, as in a Docker image layer that already holds it, its
 files are replaced in place, the manifest last; a build stopped
 midway leaves a `.sea-replacing` marker there, and the next build

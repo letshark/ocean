@@ -455,6 +455,43 @@ fn an_artifact_a_killed_build_moved_aside_is_moved_back() {
 }
 
 #[test]
+fn an_output_that_is_not_a_directory_is_refused_before_anything_is_removed() {
+    // An artifact a killed build moved aside, and a file where the output
+    // goes (a broken symlink reads the same).
+    let root = application(
+        "not-a-directory",
+        &[
+            ("src/Call.php", UNDEFINED),
+            ("build", "mine\n"),
+            (
+                ".build.sea-old-4/manifest.json",
+                "{\"format\": 1, \"ocean\": \"0.1.0\"}",
+            ),
+        ],
+    );
+    let (code, out, err) = sea(&root, &[]);
+    let left = entries(&root);
+    let (mine, artifact) = (
+        read(&root.join("build")),
+        entries(&root.join(".build.sea-old-4")),
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(
+        (code, out.as_str(), err.as_str()),
+        (
+            Some(2),
+            "",
+            "sea build: build exists and is not a directory\n"
+        )
+    );
+    assert_eq!(left, [".build.sea-old-4", "build", "src", "vendor"]);
+    assert_eq!(
+        (mine.as_str(), artifact.as_slice()),
+        ("mine\n", &["manifest.json".to_owned()][..])
+    );
+}
+
+#[test]
 fn the_layout_and_the_arguments_are_checked() {
     let hello = [("src/Hello.php", action("Hello", "/hello"))];
     let hello: Vec<(&str, &str)> = hello

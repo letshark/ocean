@@ -335,16 +335,76 @@ fn only_an_artifact_or_an_empty_directory_is_replaced() {
     assert_eq!((code, out.as_str()), (Some(2), ""));
     assert_eq!(
         err,
-        "sea build: build exists and is not an artifact (it has no manifest.json): sea build replaces only an artifact or an empty directory\n"
+        "sea build: build exists and is not an artifact (it has no manifest.json of Ocean's): sea build replaces only an artifact or an empty directory\n"
     );
     assert_eq!(read(&root.join("build/notes.txt")), "mine\n");
-    assert_eq!(entries(&root), ["build", "src", "vendor"]);
+
+    // A web root with a web app's manifest.json is not an artifact either.
+    for (file, contents) in [
+        (
+            "public/manifest.json",
+            "{\"name\": \"App\", \"start_url\": \"/\"}\n",
+        ),
+        ("public/index.html", "<!doctype html>\n"),
+    ] {
+        std::fs::create_dir_all(root.join("public")).expect("a directory");
+        std::fs::write(root.join(file), contents).expect("a file");
+    }
+    let (code, _, err) = sea(&root, &["--out", "public"]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(
+        err.starts_with("sea build: public exists and is not an artifact"),
+        "{err}"
+    );
+    assert_eq!(
+        entries(&root.join("public")),
+        ["index.html", "manifest.json"]
+    );
+    assert_eq!(entries(&root), ["build", "public", "src", "vendor"]);
 
     std::fs::remove_file(root.join("build/notes.txt")).expect("removed");
     let (code, out, _) = sea(&root, &[]);
     assert_eq!(code, Some(0), "{out}");
     assert!(root.join("build/manifest.json").is_file());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn one_build_at_a_time_and_what_a_killed_one_left_is_removed() {
+    let root = application("lock", &[("src/Hello.php", &action("Hello", "/hello"))]);
+    // What builds killed midway leave: their scratch directory and an old
+    // artifact moved aside. The pids are not this process's.
+    for left in [".build.sea-build-1", ".build.sea-old-2"] {
+        std::fs::create_dir_all(root.join(left).join("inner")).expect("a directory");
+    }
+
+    // Another build holds the lock.
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(root.join(".build.sea-lock"))
+        .expect("the lock file");
+    held.lock().expect("locked");
+    let (code, out, err) = sea(&root, &[]);
+    assert_eq!(
+        (code, out.as_str(), err.as_str()),
+        (
+            Some(2),
+            "",
+            "sea build: another sea build is writing build\n"
+        )
+    );
+    assert!(root.join(".build.sea-build-1").is_dir());
+
+    // Released: the build goes on, and removes what was left, and its lock.
+    held.unlock().expect("unlocked");
+    drop(held);
+    let (code, out, _) = sea(&root, &[]);
+    assert_eq!(code, Some(0), "{out}");
+    let left = entries(&root);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(left, ["build", "src", "vendor"]);
 }
 
 #[test]

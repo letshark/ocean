@@ -168,7 +168,21 @@ Nothing is written unless all of these pass:
 
 The manifest, `manifest.json`, is written last, and the new artifact
 then takes the old one's place. A directory that exists is replaced
-only when it is an artifact or empty. The build id is the first 16 hex
+only when it is empty or an artifact, one whose `manifest.json` is
+Ocean's (a web app's `manifest.json` is not). Where the old artifact
+cannot be moved, as in a Docker image layer that already holds it, its
+files are replaced in place, the manifest last. One build at a time
+writes an output: a second one started meanwhile stops at once (exit 2).
+What a build killed midway left beside the output (`.build.sea-build-*`)
+is removed by the next one.
+
+A runtime already serving an artifact that a build replaces keeps
+its workers. A worker it starts afterwards (after a crash, say) loads
+the new code: when the build id is the same, because only method bodies
+changed, it serves it; when it is not, the runtime refuses that worker
+and answers 503 until it is restarted on the new artifact.
+
+The build id is the first 16 hex
 characters of the blake3 hash of the route table and the generated
 PHP: two builds share an id only when they wrote the same, and the
 runtime refuses a worker that loaded another build. `sea build` exits 0

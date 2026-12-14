@@ -21,7 +21,14 @@
 //!
 //! The manifest is written into that directory last, and the directory
 //! then takes the output's place: an output that exists is replaced only
-//! when it is an artifact (it has a manifest) or empty.
+//! when it is an artifact (its `manifest.json` is Ocean's) or empty. Where
+//! the output cannot be moved (a directory of a lower image layer, under
+//! overlayfs), its files are replaced in place, the manifest last.
+//!
+//! One build at a time writes an output: a lock file beside it
+//! (`.<out>.sea-lock`, released when the process ends, however it ends)
+//! holds the others off, and whoever holds it removes what a build killed
+//! midway left beside the output.
 //!
 //! The build id is the first 16 hex characters of the blake3 hash of the
 //! route table and the generated files as they read with the id left
@@ -145,6 +152,7 @@ pub fn run(options: &Options, root: &Path) -> Result<Built, Failure> {
             options.out
         ))
     })?;
+    let _lock = Lock::take(&out, &options.out)?;
 
     // 1. The source, as sea check checks it.
     let analyzer = Analyzer::new(None).map_err(|error| Failure(error.to_string()))?;
@@ -350,12 +358,92 @@ pub(super) fn build_id(draft: &Output) -> String {
     hasher.finalize().to_hex()[..16].to_owned()
 }
 
-/// A path beside `out`, named after it and this process.
-fn sibling(out: &Path, what: &str) -> PathBuf {
+/// A path beside `out`, named after it: `.<out>.<what>`.
+fn beside(out: &Path, what: &str) -> PathBuf {
     let name = out
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    out.with_file_name(format!(".{name}.{what}-{}", std::process::id()))
+    out.with_file_name(format!(".{name}.{what}"))
+}
+
+/// A directory beside `out`, named after it and this process.
+fn sibling(out: &Path, what: &str) -> PathBuf {
+    beside(out, &format!("{what}-{}", std::process::id()))
+}
+
+/// The lock on an output, held for a whole build; its file is removed
+/// when it is dropped, and the lock is released then or when the process
+/// ends.
+struct Lock {
+    path: PathBuf,
+    _file: fs::File,
+}
+
+impl Lock {
+    /// Takes the lock on `out`, then removes what earlier builds that did
+    /// not finish left beside it. `name` is `out` as the user wrote it.
+    fn take(out: &Path, name: &str) -> Result<Self, Failure> {
+        let path = beside(out, "sea-lock");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|error| Failure(format!("cannot lock {name}: {error}")))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(Failure(format!("another sea build is writing {name}")));
+            }
+            Err(fs::TryLockError::Error(error)) => {
+                return Err(Failure(format!("cannot lock {name}: {error}")));
+            }
+        }
+        let lock = Self { path, _file: file };
+        // Held: whatever is named like this build's own directories is
+        // what a build that did not finish left.
+        let prefixes = [beside(out, "sea-build-"), beside(out, "sea-old-")].map(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        });
+        let parent = out.parent().unwrap_or(out);
+        let entries = fs::read_dir(parent)
+            .map_err(|error| Failure(format!("cannot read {}: {error}", parent.display())))?;
+        for entry in entries.flatten() {
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            if prefixes
+                .iter()
+                .flatten()
+                .any(|prefix| file_name.starts_with(prefix.as_str()))
+            {
+                fs::remove_dir_all(entry.path()).map_err(|error| {
+                    Failure(format!(
+                        "cannot remove {}, left by a sea build that did not finish: {error}",
+                        entry.path().display()
+                    ))
+                })?;
+            }
+        }
+        Ok(lock)
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Removed before the handle closes, so the lock is held until the
+        // name is gone.
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Whether `path` is a manifest Ocean wrote, of any format or version: a
+/// JSON object with a whole-number `format` and a string `ocean`. A web
+/// app's `manifest.json` is not one.
+fn is_ocean_manifest(path: &Path) -> bool {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|manifest| manifest["format"].is_u64() && manifest["ocean"].is_string())
 }
 
 fn text(path: &Path) -> Result<String, Failure> {
@@ -380,7 +468,8 @@ fn write_partial(partial: &Path, output: &Output) -> Result<(), Failure> {
 
 /// Puts `partial` in `out`'s place. An `out` that exists must be an
 /// artifact or empty; it is removed once `partial` is in place, and when
-/// that fails, it is returned with why.
+/// that fails, it is returned with why. Where `out` cannot be moved to
+/// another directory, its files are replaced in place.
 fn replace(out: &Path, partial: &Path, name: &str) -> Result<Option<(PathBuf, String)>, Failure> {
     let refuse = |reason: String| {
         let _ = fs::remove_dir_all(partial);
@@ -397,14 +486,24 @@ fn replace(out: &Path, partial: &Path, name: &str) -> Result<Option<(PathBuf, St
                 Ok(mut entries) => entries.next().is_none(),
                 Err(error) => return refuse(format!("cannot read {name}: {error}")),
             };
-            if !empty && !out.join(MANIFEST_FILE).is_file() {
+            if !empty && !is_ocean_manifest(&out.join(MANIFEST_FILE)) {
                 return refuse(format!(
-                    "{name} exists and is not an artifact (it has no {MANIFEST_FILE}): sea build replaces only an artifact or an empty directory"
+                    "{name} exists and is not an artifact (it has no {MANIFEST_FILE} of Ocean's): sea build replaces only an artifact or an empty directory"
                 ));
             }
             let old = sibling(out, "sea-old");
-            if let Err(error) = fs::rename(out, &old) {
-                return refuse(format!("cannot move {name} aside: {error}"));
+            match fs::rename(out, &old) {
+                Ok(()) => {}
+                // A directory of a lower image layer, under overlayfs.
+                Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+                    return match replace_in_place(out, partial) {
+                        Ok(()) => Ok(None),
+                        Err(error) => refuse(format!(
+                            "cannot replace {name} in place: {error}; it is left without its manifest: remove it and build again"
+                        )),
+                    };
+                }
+                Err(error) => return refuse(format!("cannot move {name} aside: {error}")),
             }
             Some(old)
         }
@@ -419,6 +518,33 @@ fn replace(out: &Path, partial: &Path, name: &str) -> Result<Option<(PathBuf, St
         Ok(()) => None,
         Err(error) => Some((old, error.to_string())),
     }))
+}
+
+/// Replaces the files of `out`, an artifact or an empty directory, with
+/// those of `partial`, in place, and removes `partial`. The old manifest
+/// goes first and the new one comes last, so the directory is never read
+/// as an artifact while it is part old, part new.
+fn replace_in_place(out: &Path, partial: &Path) -> std::io::Result<()> {
+    match fs::remove_file(out.join(MANIFEST_FILE)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    for entry in fs::read_dir(out)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    for entry in fs::read_dir(partial)? {
+        let entry = entry?;
+        if entry.file_name() != MANIFEST_FILE {
+            fs::rename(entry.path(), out.join(entry.file_name()))?;
+        }
+    }
+    fs::rename(partial.join(MANIFEST_FILE), out.join(MANIFEST_FILE))?;
+    fs::remove_dir(partial)
 }
 
 /// `diagnostic`, reported on a file of `partial`, with that file named
@@ -623,6 +749,111 @@ mod tests {
         ] {
             assert_ne!(one, build_id(&other));
         }
+    }
+
+    /// A fresh directory holding `files`.
+    fn directory(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("ocean-sea-command-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("a directory");
+        for (file, contents) in files {
+            fs::write(dir.join(file), contents).expect("a file");
+        }
+        dir
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("a directory")
+            .map(|entry| {
+                entry
+                    .expect("an entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn only_ocean_s_manifest_makes_an_artifact() {
+        let dir = directory(
+            "manifests",
+            &[
+                (
+                    "ocean.json",
+                    r#"{"format": 1, "ocean": "0.1.0", "build": "b"}"#,
+                ),
+                ("older.json", r#"{"format": 0, "ocean": "0.0.1"}"#),
+                (
+                    "pwa.json",
+                    r#"{"name": "App", "start_url": "/", "icons": []}"#,
+                ),
+                ("format-only.json", r#"{"format": 1}"#),
+                ("text.json", "not json"),
+            ],
+        );
+        let found: Vec<(&str, bool)> = [
+            "ocean.json",
+            "older.json",
+            "pwa.json",
+            "format-only.json",
+            "text.json",
+            "missing.json",
+        ]
+        .into_iter()
+        .map(|file| (file, is_ocean_manifest(&dir.join(file))))
+        .collect();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            found,
+            [
+                ("ocean.json", true),
+                ("older.json", true),
+                ("pwa.json", false),
+                ("format-only.json", false),
+                ("text.json", false),
+                ("missing.json", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_artifact_is_replaced_in_place_the_manifest_last() {
+        let out = directory(
+            "in-place-out",
+            &[
+                ("manifest.json", "old manifest"),
+                ("Container.php", "old container"),
+                ("Stale.php", "from an older build"),
+            ],
+        );
+        fs::create_dir(out.join("nested")).expect("a directory");
+        let partial = directory(
+            "in-place-partial",
+            &[
+                ("manifest.json", "new manifest"),
+                ("Container.php", "new container"),
+                ("Routes.php", "new routes"),
+            ],
+        );
+        replace_in_place(&out, &partial).expect("replaced");
+        let (names, manifest, container) = (
+            entries(&out),
+            fs::read_to_string(out.join("manifest.json")).expect("a manifest"),
+            fs::read_to_string(out.join("Container.php")).expect("a file"),
+        );
+        let partial_left = partial.exists();
+        let _ = fs::remove_dir_all(&out);
+        assert_eq!(names, ["Container.php", "Routes.php", "manifest.json"]);
+        assert_eq!(
+            (manifest.as_str(), container.as_str()),
+            ("new manifest", "new container")
+        );
+        assert!(!partial_left);
     }
 
     #[test]

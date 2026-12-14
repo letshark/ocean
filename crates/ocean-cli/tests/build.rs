@@ -377,6 +377,8 @@ fn one_build_at_a_time_and_what_a_killed_one_left_is_removed() {
     for left in [".build.sea-build-1", ".build.sea-old-2"] {
         std::fs::create_dir_all(root.join(left).join("inner")).expect("a directory");
     }
+    // Or a file by such a name.
+    std::fs::write(root.join(".build.sea-build-3"), "").expect("a file");
 
     // Another build holds the lock.
     let held = std::fs::OpenOptions::new()

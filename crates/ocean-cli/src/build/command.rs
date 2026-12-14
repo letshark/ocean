@@ -23,7 +23,9 @@
 //! then takes the output's place: an output that exists is replaced only
 //! when it is an artifact (its `manifest.json` is Ocean's) or empty. Where
 //! the output cannot be moved (a directory of a lower image layer, under
-//! overlayfs), its files are replaced in place, the manifest last.
+//! overlayfs), its files are replaced in place, the manifest last, with a
+//! marker ([`REPLACING`]) in it meanwhile, so a build stopped there leaves
+//! an output the next one replaces.
 //!
 //! One build at a time writes an output: a lock file beside it
 //! (`.<out>.sea-lock`, released when the process ends, however it ends)
@@ -61,6 +63,11 @@ const AUTOLOAD: &str = "vendor/autoload.php";
 
 /// The worker script, in the artifact.
 const WORKER: &str = "worker.php";
+
+/// In an artifact being replaced in place: written before the old files
+/// go and removed after the new manifest is in, so an output a build was
+/// stopped in the middle of is still `sea build`'s to replace.
+const REPLACING: &str = ".sea-replacing";
 
 /// The options of one `sea build`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -416,7 +423,13 @@ impl Lock {
                 .flatten()
                 .any(|prefix| file_name.starts_with(prefix.as_str()))
             {
-                fs::remove_dir_all(entry.path()).map_err(|error| {
+                // A directory as this build makes them, or anything else
+                // by that name: a file, or a symlink, removed itself.
+                let removed = match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => fs::remove_dir_all(entry.path()),
+                    _ => fs::remove_file(entry.path()),
+                };
+                removed.map_err(|error| {
                     Failure(format!(
                         "cannot remove {}, left by a sea build that did not finish: {error}",
                         entry.path().display()
@@ -486,7 +499,10 @@ fn replace(out: &Path, partial: &Path, name: &str) -> Result<Option<(PathBuf, St
                 Ok(mut entries) => entries.next().is_none(),
                 Err(error) => return refuse(format!("cannot read {name}: {error}")),
             };
-            if !empty && !is_ocean_manifest(&out.join(MANIFEST_FILE)) {
+            if !empty
+                && !is_ocean_manifest(&out.join(MANIFEST_FILE))
+                && !out.join(REPLACING).is_file()
+            {
                 return refuse(format!(
                     "{name} exists and is not an artifact (it has no {MANIFEST_FILE} of Ocean's): sea build replaces only an artifact or an empty directory"
                 ));
@@ -525,12 +541,21 @@ fn replace(out: &Path, partial: &Path, name: &str) -> Result<Option<(PathBuf, St
 /// goes first and the new one comes last, so the directory is never read
 /// as an artifact while it is part old, part new.
 fn replace_in_place(out: &Path, partial: &Path) -> std::io::Result<()> {
+    // Before anything goes: an output this build stops in the middle of
+    // is still one the next build may replace.
+    fs::write(
+        out.join(REPLACING),
+        "sea build is replacing this artifact; the next sea build finishes it.\n",
+    )?;
     match fs::remove_file(out.join(MANIFEST_FILE)) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
         _ => {}
     }
     for entry in fs::read_dir(out)? {
         let entry = entry?;
+        if entry.file_name() == REPLACING {
+            continue;
+        }
         if entry.file_type()?.is_dir() {
             fs::remove_dir_all(entry.path())?;
         } else {
@@ -544,6 +569,7 @@ fn replace_in_place(out: &Path, partial: &Path) -> std::io::Result<()> {
         }
     }
     fs::rename(partial.join(MANIFEST_FILE), out.join(MANIFEST_FILE))?;
+    fs::remove_file(out.join(REPLACING))?;
     fs::remove_dir(partial)
 }
 
@@ -854,6 +880,37 @@ mod tests {
             ("new manifest", "new container")
         );
         assert!(!partial_left);
+    }
+
+    #[test]
+    fn an_in_place_replacement_stopped_midway_is_finished_by_the_next_build() {
+        let out = directory(
+            "midway-out",
+            &[
+                ("manifest.json", r#"{"format": 1, "ocean": "0.1.0"}"#),
+                ("Container.php", "old container"),
+            ],
+        );
+        // Stopped before its manifest is in: the new one is missing.
+        let broken = directory("midway-broken", &[("Container.php", "new container")]);
+        assert!(replace_in_place(&out, &broken).is_err());
+        let stopped = entries(&out);
+        let _ = fs::remove_dir_all(&broken);
+
+        let partial = directory(
+            "midway-partial",
+            &[
+                ("manifest.json", "new manifest"),
+                ("Container.php", "new container"),
+                ("Routes.php", "new routes"),
+            ],
+        );
+        let replaced = replace(&out, &partial, "out");
+        let finished = entries(&out);
+        let _ = fs::remove_dir_all(&out);
+        assert_eq!(stopped, [".sea-replacing", "Container.php"]);
+        assert!(replaced.is_ok(), "{replaced:?}");
+        assert_eq!(finished, ["Container.php", "Routes.php", "manifest.json"]);
     }
 
     #[test]

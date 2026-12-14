@@ -171,7 +171,9 @@ then takes the old one's place. A directory that exists is replaced
 only when it is empty or an artifact, one whose `manifest.json` is
 Ocean's (a web app's `manifest.json` is not). Where the old artifact
 cannot be moved, as in a Docker image layer that already holds it, its
-files are replaced in place, the manifest last. One build at a time
+files are replaced in place, the manifest last; a build stopped
+midway leaves a `.sea-replacing` marker there, and the next build
+replaces that output too. One build at a time
 writes an output: a second one started meanwhile stops at once (exit 2).
 What a build killed midway left beside the output (`.build.sea-build-*`)
 is removed by the next one.

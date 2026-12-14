@@ -110,6 +110,66 @@ fn a_type_error_stays_an_error() {
     assert!(out.contains("error[non-existent-function]"), "{out}");
 }
 
+/// A constructor with six parameters: Mago's linter reports
+/// `excessive-parameter-list` at its error level.
+const SIX: &str = "<?php\n\ndeclare(strict_types=1);\n\nnamespace App;\n\nfinal readonly class Order\n{\n    public function __construct(\n        public int $a,\n        public int $b,\n        public int $c,\n        public int $d,\n        public int $e,\n        public int $f,\n    ) {}\n}\n";
+
+#[test]
+fn a_linter_rule_mago_reports_as_an_error_takes_its_code_s_level() {
+    let run = |name: &str, toml: &'static str| {
+        let (code, out, err) = sea(
+            &application(name, &[("src/Order.php", SIX), ("ocean.toml", toml)]),
+            &[],
+        );
+        (
+            code,
+            out.lines().last().unwrap_or_default().to_owned(),
+            out,
+            err,
+        )
+    };
+
+    let (code, summary, out, _) = run("rule-default", "");
+    assert_eq!(
+        (code, summary.as_str()),
+        (Some(1), "1 error, 0 warnings"),
+        "{out}"
+    );
+    assert!(
+        out.starts_with("error[excessive-parameter-list]: Parameter list is too long.\n  --> src/Order.php:9:32\n"),
+        "{out}"
+    );
+    // The warnings' level does not lower it: only its code's does.
+    let (code, summary, out, _) = run("rule-warnings", "[build]\nwarnings = \"allow\"\n");
+    assert_eq!(
+        (code, summary.as_str()),
+        (Some(1), "1 error, 0 warnings"),
+        "{out}"
+    );
+    let (code, summary, out, _) = run(
+        "rule-warn",
+        "[build.lints]\nexcessive-parameter-list = \"warn\"\n",
+    );
+    assert_eq!(
+        (code, summary.as_str()),
+        (Some(0), "0 errors, 1 warning"),
+        "{out}"
+    );
+    assert!(
+        out.starts_with("warning[excessive-parameter-list]"),
+        "{out}"
+    );
+    let (code, summary, out, _) = run(
+        "rule-allow",
+        "[build.lints]\nexcessive-parameter-list = \"allow\"\n",
+    );
+    assert_eq!(
+        (code, summary.as_str()),
+        (Some(0), "0 errors, 0 warnings"),
+        "{out}"
+    );
+}
+
 #[test]
 fn what_cannot_run_exits_2() {
     let unknown = application(

@@ -1,15 +1,18 @@
 //! Lint levels (ADR-0002): what a diagnostic becomes once `ocean.toml` is
-//! applied. A level applies per report, not per code: a report at Mago's
-//! error level (a type or syntax error, `invalid-allow`) is always an
-//! error, whatever its code's level; a report at warning, help or note
-//! level takes its code's level, or else the warnings' level, which is
-//! the selected profile's or, without one, `[build]`'s.
+//! applied. A report at warning, help or note level takes its code's
+//! level, or else the warnings' level, which is the selected profile's or,
+//! without one, `[build]`'s. A report at Mago's error level is an error:
+//! a type or syntax error, `invalid-allow`, and the rest of the analysis's
+//! and Ocean's. But for a rule of Mago's linter, whose code's level, when
+//! `ocean.toml` sets one, applies whatever Mago's level for it (Mago
+//! reports `too-many-methods`, `no-eval` and others as errors); without
+//! one, it stays an error, and the warnings' level does not lower it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
-use crate::{Diagnostic, Lint, Severity, mago};
+use crate::{Diagnostic, Lint, Severity, Tool, mago};
 
 /// A level as `ocean.toml` writes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +50,8 @@ pub enum Outcome {
 pub struct Levels {
     warnings: Level,
     codes: BTreeMap<String, Level>,
+    /// The codes set in `codes` that are rules of Mago's linter.
+    rules: BTreeSet<String>,
 }
 
 impl Default for Levels {
@@ -55,6 +60,7 @@ impl Default for Levels {
         Self {
             warnings: Level::Deny,
             codes: BTreeMap::new(),
+            rules: BTreeSet::new(),
         }
     }
 }
@@ -70,21 +76,36 @@ impl Levels {
         for code in codes.keys() {
             check_code(code)?;
         }
-        Ok(Self { warnings, codes })
+        let linter = mago::codes().rules;
+        let rules = codes
+            .keys()
+            .filter(|code| linter.contains(&code.as_str()))
+            .cloned()
+            .collect();
+        Ok(Self {
+            warnings,
+            codes,
+            rules,
+        })
     }
 
     /// What `diagnostic` is reported as, or `None` when it is not.
     #[must_use]
     pub fn outcome(&self, diagnostic: &Diagnostic) -> Option<Outcome> {
-        if diagnostic.severity == Severity::Error {
-            return Some(Outcome::Error);
-        }
-        let level = diagnostic
-            .code
-            .as_deref()
-            .and_then(|code| self.codes.get(code))
-            .copied()
-            .unwrap_or(self.warnings);
+        let code = diagnostic.code.as_deref();
+        let set = code.and_then(|code| self.codes.get(code)).copied();
+        let level = if diagnostic.severity == Severity::Error {
+            match (set, code) {
+                (Some(level), Some(code))
+                    if diagnostic.tool == Tool::Lint && self.rules.contains(code) =>
+                {
+                    level
+                }
+                _ => return Some(Outcome::Error),
+            }
+        } else {
+            set.unwrap_or(self.warnings)
+        };
         match level {
             Level::Deny => Some(Outcome::Error),
             Level::Warn => Some(Outcome::Warning),
@@ -275,6 +296,51 @@ mod tests {
         // An error stays one, whatever its code's level.
         assert_eq!(
             levels.outcome(&diagnostic(Severity::Error, "unused-result")),
+            Some(Outcome::Error)
+        );
+    }
+
+    #[test]
+    fn a_linter_rule_takes_its_code_s_level_whatever_mago_s() {
+        let levels = Levels::new(
+            Level::Allow,
+            BTreeMap::from([
+                ("too-many-methods".to_owned(), Level::Allow),
+                ("excessive-parameter-list".to_owned(), Level::Warn),
+                ("no-eval".to_owned(), Level::Deny),
+                ("invalid-argument".to_owned(), Level::Allow),
+            ]),
+        )
+        .expect("known codes");
+        let lint = |code: &str| Diagnostic {
+            tool: Tool::Lint,
+            ..diagnostic(Severity::Error, code)
+        };
+        assert_eq!(levels.outcome(&lint("too-many-methods")), None);
+        assert_eq!(
+            levels.outcome(&lint("excessive-parameter-list")),
+            Some(Outcome::Warning)
+        );
+        assert_eq!(levels.outcome(&lint("no-eval")), Some(Outcome::Error));
+        // Not set: an error, though the warnings are allowed.
+        assert_eq!(
+            levels.outcome(&lint("too-many-properties")),
+            Some(Outcome::Error)
+        );
+        // Only a rule's code: what the linter reports of a file it cannot
+        // parse (`syntax`, `parse`, `semantics`) is no rule's.
+        assert_eq!(levels.outcome(&lint("syntax")), Some(Outcome::Error));
+        assert_eq!(
+            levels.outcome(&lint("invalid-argument")),
+            Some(Outcome::Error)
+        );
+        // The analysis's errors stay errors, whatever their code's level.
+        assert_eq!(
+            levels.outcome(&diagnostic(Severity::Error, "invalid-argument")),
+            Some(Outcome::Error)
+        );
+        assert_eq!(
+            levels.outcome(&diagnostic(Severity::Error, "too-many-methods")),
             Some(Outcome::Error)
         );
     }

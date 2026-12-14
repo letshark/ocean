@@ -201,6 +201,9 @@ pub const OFF: [&str; 3] = [
 pub struct Codes {
     /// What the analyzer and the linter, as Ocean runs them, can report.
     pub reported: Vec<&'static str>,
+    /// The linter's rules Ocean runs, among [`Self::reported`]: not what
+    /// the linter reports of a file it cannot parse.
+    pub rules: Vec<&'static str>,
     /// Linter rules that do not run in Ocean: [`OFF`], and the rules Mago
     /// itself leaves off by default or for lack of an integration.
     pub not_run: Vec<&'static str>,
@@ -222,8 +225,9 @@ pub fn codes() -> Codes {
         reported: IssueCode::all()
             .iter()
             .map(IssueCode::as_str)
-            .chain(run)
+            .chain(run.iter().copied())
             .collect(),
+        rules: run,
         not_run,
     }
 }

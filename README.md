@@ -88,11 +88,11 @@ Ocean's lints:
 | `blocking-call` | A call that blocks the worker: sleep, database, network, DNS, processes, file locks, mail |
 | `static-state` | A `static` variable, or a write to a static property, in code that runs per request |
 
-Every report at error level is always an error: Mago's errors (syntax,
-types, undefined names, wrong arguments, ...), and Ocean's
-`invalid-allow`, `comment-pragma` and `misplaced-attribute` (`#[Route]`,
-`#[Binds]` or `#[RequestScoped]` on anything but a class, `#[Env]` on
-anything but a constructor parameter). Reports at warning, help or note
+A report at error level is an error: Mago's analysis (syntax, types,
+undefined names, wrong arguments, ...), and Ocean's `invalid-allow`,
+`comment-pragma` and `misplaced-attribute` (`#[Route]`, `#[Binds]` or
+`#[RequestScoped]` on anything but a class, `#[Env]` on anything but a
+constructor parameter) always are. Reports at warning, help or note
 level, Ocean's lints among them, follow `ocean.toml`, and by default
 they are errors too:
 
@@ -112,6 +112,19 @@ profile's `warnings`, then `[build]`'s. Codes are Ocean's lints and
 Mago's codes; an unknown one is an error that names the closest known
 code, and a Mago linter rule that does not run in Ocean (`file-name`,
 for one) cannot be given a level.
+
+Mago's linter reports some of its rules at error level: the size rules
+(`too-many-methods`, `excessive-parameter-list`, ...) and rules such as
+`no-eval` and `no-literal-password`. Such a rule takes its code's level
+in `[build.lints]`, whatever Mago's level; without one it stays an
+error, and `warnings` does not lower it. A constructor with more than
+five parameters, common in a class the container builds, is reported
+as `excessive-parameter-list`:
+
+```toml
+[build.lints]
+excessive-parameter-list = "warn"
+```
 
 `blocking-call` is `deny` by default, and Ocean's async drivers come
 after v0.1. Until an application can move its database or HTTP calls to

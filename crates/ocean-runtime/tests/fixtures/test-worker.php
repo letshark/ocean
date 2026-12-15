@@ -11,6 +11,7 @@ declare(strict_types=1);
 //   wrong-id      answers with the request id plus one
 //   never-ready   never sends its ready frame
 //   exit-at-boot  exits with 3 before its ready frame
+//   slow-boot     like normal, but waits 300 ms before its ready frame
 // It announces the build in $build, which the artifact's worker script sets,
 // or "test" when it runs on its own (tests/pool.rs).
 // Routes: /hello, /echo (method header, body unchanged), /pid, /crash (the
@@ -37,6 +38,9 @@ if ($mode === 'exit-at-boot') {
 if ($mode === 'never-ready') {
     sleep(600);
     exit(0);
+}
+if ($mode === 'slow-boot') {
+    usleep(300_000);
 }
 
 $input = new FrameStream(\STDIN);

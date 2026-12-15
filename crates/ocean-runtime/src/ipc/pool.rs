@@ -28,6 +28,11 @@
 //! A worker's stderr is read line by line and logged as events with target
 //! `php` and the worker's pid, so PHP's messages carry the process they came
 //! from and stay in the runtime's log format.
+//!
+//! A reload ([`Pool::reload`]) replaces every worker with a fresh one, which
+//! loads the application's PHP anew: each worker started before it is
+//! stopped once it is idle, never during a request, and its watcher starts
+//! the replacement.
 
 use std::ffi::OsString;
 use std::future::Future;
@@ -36,7 +41,7 @@ use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
@@ -183,6 +188,8 @@ pub struct RestartStats {
     pub last: Option<Duration>,
     /// Workers stopped because they were above [`PoolOptions::max_rss`].
     pub memory_retirements: u64,
+    /// Workers stopped because a reload asked for fresh ones.
+    pub reload_retirements: u64,
 }
 
 /// Why a new worker did not join the pool.
@@ -270,6 +277,9 @@ impl error::Error for PoolError {}
 
 struct Worker {
     pid: u32,
+    /// The pool's generation when it was started: one below the pool's
+    /// once a reload asked for fresh workers.
+    generation: u64,
     /// Dropping it shuts the socket down for writing: the worker reads end
     /// of stream.
     input: OwnedWriteHalf,
@@ -286,6 +296,9 @@ impl Worker {
     /// Starts a worker on a new socket pair and waits for its ready frame.
     async fn spawn(pool: &Arc<Pool>) -> Result<Self, PoolError> {
         // Both ends are close-on-exec, so no other worker inherits them.
+        // Read before the process starts: a reload after this point finds
+        // the worker out of date, since it may have loaded the old code.
+        let generation = pool.generation.load(Ordering::Acquire);
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().map_err(PoolError::Spawn)?;
         let theirs_out = theirs.try_clone().map_err(PoolError::Spawn)?;
         let mut command = Command::new(&pool.command.program);
@@ -369,6 +382,7 @@ impl Worker {
         ));
         Ok(Self {
             pid,
+            generation,
             input,
             output,
             state,
@@ -570,6 +584,9 @@ pub struct Pool {
     /// Set while replacements fail to boot; cleared when one succeeds.
     boot_failing: AtomicBool,
     outage: Mutex<Outage>,
+    /// Raised by each reload; a worker started under a lower one is
+    /// stopped when idle.
+    generation: AtomicU64,
 }
 
 impl Pool {
@@ -595,6 +612,7 @@ impl Pool {
             restarts: Mutex::new(RestartStats::default()),
             boot_failing: AtomicBool::new(false),
             outage: Mutex::new(Outage::default()),
+            generation: AtomicU64::new(0),
         });
 
         let mut boots = JoinSet::new();
@@ -714,14 +732,53 @@ impl Pool {
         }
     }
 
+    /// Parks `worker` in the idle list, or stops it: when the pool shuts
+    /// down, or when it was started before a reload (its watcher then
+    /// starts a fresh one).
     fn put_idle(&self, worker: Worker) {
         if self.available.is_closed() {
             // Shutting down: stop the worker instead of parking it.
             tokio::spawn(worker.stop(DEFAULT_STOP_TIMEOUT));
             return;
         }
+        if worker.generation < self.generation.load(Ordering::Acquire) {
+            self.retire_for_reload(worker);
+            return;
+        }
         self.lock_idle().push(worker);
         self.available.add_permits(1);
+    }
+
+    /// Has every worker replaced by a fresh one, which loads the
+    /// application's PHP anew: the idle ones now, a busy one once it has
+    /// answered its request, one still booting once it is ready. Each is
+    /// stopped with the stop frame and replaced by its watcher. Nothing
+    /// happens once shutdown started.
+    pub fn reload(&self) {
+        if self.available.is_closed() {
+            return;
+        }
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let workers = std::mem::take(&mut *self.lock_idle());
+        for _ in &workers {
+            // One permit per entry, as in forget_idle: a taker holding one
+            // finds the list short and waits again.
+            if let Ok(permit) = self.available.try_acquire() {
+                permit.forget();
+            }
+        }
+        for worker in workers {
+            self.retire_for_reload(worker);
+        }
+    }
+
+    fn retire_for_reload(&self, worker: Worker) {
+        info!(worker = worker.pid, "worker stopped for the reload");
+        {
+            let mut stats = self.restarts.lock().unwrap_or_else(PoisonError::into_inner);
+            stats.reload_retirements += 1;
+        }
+        tokio::spawn(worker.stop(DEFAULT_STOP_TIMEOUT));
     }
 
     /// Returns a worker that just answered to the idle list, unless it is

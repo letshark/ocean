@@ -427,3 +427,94 @@ async fn a_worker_that_answers_another_request_is_replaced() {
     .await;
     within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
 }
+
+/// A reload replaces every worker with a fresh one: an idle one at once, a
+/// busy one once it has answered, and its request succeeds. A request sent
+/// meanwhile waits for a worker instead of failing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_replaces_every_worker_none_during_a_request() {
+    let pool = start("normal", options(2)).await;
+    let before: HashSet<u32> = pool.idle_pids().into_iter().collect();
+
+    let slow = {
+        let pool = Arc::clone(&pool);
+        tokio::spawn(async move { body_of(&pool, "/sleep?ms=500").await })
+    };
+    assert!(
+        eventually(|| pool.idle_pids().len() == 1).await,
+        "no worker took the slow request"
+    );
+    let busy = before
+        .iter()
+        .copied()
+        .find(|pid| !pool.idle_pids().contains(pid))
+        .expect("the busy worker");
+
+    pool.reload();
+    // The first request after the reload already finds a fresh worker: the
+    // idle one is not trusted with one more request.
+    let fresh: u32 = body_of(&pool, "/pid").await.parse().expect("a pid");
+    assert!(
+        !before.contains(&fresh),
+        "worker {fresh} answered after the reload"
+    );
+    // The busy worker is still at its request.
+    assert!(alive(busy), "worker {busy} stopped during its request");
+    assert_eq!(pool.restart_stats().reload_retirements, 1);
+
+    assert_eq!(
+        within("the slow request", slow).await.expect("joined"),
+        "slept"
+    );
+    assert!(
+        eventually(|| pool.restart_stats().reload_retirements == 2 && pool.idle_pids().len() == 2)
+            .await,
+        "{:?}, idle {:?}",
+        pool.restart_stats(),
+        pool.idle_pids()
+    );
+    for pid in &before {
+        assert!(
+            eventually(|| !alive(*pid)).await,
+            "worker {pid} still running"
+        );
+        assert!(!pool.idle_pids().contains(pid), "worker {pid} kept");
+    }
+    assert_eq!(pool.admitted(), 2);
+    within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
+}
+
+/// A worker still booting when a reload comes may have loaded the old code:
+/// it is replaced too, once it is ready.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_booting_during_a_reload_is_replaced_too() {
+    let pool = start("slow-boot", options(1)).await;
+    // The worker leaves on its own; its replacement takes 300 ms to boot.
+    assert_eq!(body_of(&pool, "/quit").await, "bye");
+    assert!(
+        eventually(|| pool.admitted() == 0).await,
+        "the worker stayed"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    pool.reload();
+    assert!(
+        eventually(|| pool.restart_stats().reload_retirements == 1
+            && pool.restart_stats().count == 2
+            && pool.idle_pids().len() == 1)
+        .await,
+        "{:?}",
+        pool.restart_stats()
+    );
+    assert_eq!(body_of(&pool, "/hello").await, "Hello, World!");
+    within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_after_shutdown_does_nothing() {
+    let pool = start("normal", options(1)).await;
+    within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
+    pool.reload();
+    assert_eq!(pool.restart_stats().reload_retirements, 0);
+    assert_eq!(pool.admitted(), 0);
+}

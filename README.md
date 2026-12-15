@@ -207,6 +207,11 @@ the new code: when the build id is the same, because only method bodies
 changed, it serves it; when it is not, the runtime refuses that worker
 and answers 503 until it is restarted on the new artifact.
 
+SIGHUP reloads the workers: each is stopped once it is idle, never
+during a request, and replaced by a fresh one that loads the code as it
+is now (`kill -HUP <pid>`). It serves a build with the same id without
+a restart; SIGTERM and SIGINT stop the runtime.
+
 The build id is the first 16 hex
 characters of the blake3 hash of the route table and the generated
 PHP: two builds share an id only when they wrote the same, and the

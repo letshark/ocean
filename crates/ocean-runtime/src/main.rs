@@ -1,5 +1,7 @@
 //! `ocean-runtime`: serves HTTP until SIGTERM or SIGINT, then lets open
-//! connections finish (ADR-0001, ADR-0015).
+//! connections finish (ADR-0001, ADR-0015). SIGHUP reloads the PHP
+//! workers: each is replaced by a fresh one once it is idle, so the
+//! application's PHP is loaded anew and no request is lost.
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -64,6 +66,9 @@ fn serve(config: &Config) -> ExitCode {
             listen_for("SIGTERM", SignalKind::terminate()),
             listen_for("SIGINT", SignalKind::interrupt()),
         );
+        // SIGHUP's default action ends the process too: one sent while the
+        // workers boot reloads them once they are up.
+        let hangup = listen_for("SIGHUP", SignalKind::hangup());
 
         // Nothing is served without an artifact the build checked (plan
         // gate 1).
@@ -92,6 +97,9 @@ fn serve(config: &Config) -> ExitCode {
         let Some(pool) = start_pool(&artifact, &config.workers).await else {
             return ExitCode::FAILURE;
         };
+        if let Some(hangup) = hangup {
+            tokio::spawn(reload_on(hangup, Arc::clone(&pool)));
+        }
 
         let router = Arc::new(Router::new(&artifact.manifest().routes));
 
@@ -198,6 +206,16 @@ fn listen_for(name: &'static str, kind: SignalKind) -> Option<Signal> {
             error!(signal = %name, %error, "cannot listen for the signal");
             None
         }
+    }
+}
+
+/// Reloads the workers on each SIGHUP (what `sea dev` sends after a build
+/// that changed only PHP the workers load), until the runtime exits.
+async fn reload_on(mut hangup: Signal, pool: Arc<Pool>) {
+    while hangup.recv().await.is_some() {
+        // Before the lines of the workers it stops.
+        info!(signal = "SIGHUP", "reloading the PHP workers");
+        pool.reload();
     }
 }
 

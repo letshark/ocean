@@ -154,3 +154,40 @@ async fn the_text_format_is_for_people() {
     );
     assert!(!rest.contains('{') && !rest.contains('"'), "{rest}");
 }
+
+/// SIGHUP reloads the workers: a fresh one answers, and the runtime keeps
+/// serving and still stops cleanly.
+#[tokio::test]
+async fn sighup_reloads_the_workers() {
+    let runtime = Runtime::start(WORKER, ARGS).await;
+    let mut stream = runtime.connect().await;
+    let first = get(&mut stream, "/pid").await;
+    assert_eq!(first.status, 200);
+
+    runtime.signal("HUP");
+    let mut fresh = None;
+    for _ in 0..500 {
+        let reply = get(&mut stream, "/pid").await;
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        if reply.text() != first.text() {
+            fresh = Some(reply.text());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let fresh = fresh.expect("a fresh worker within 5 s");
+
+    runtime.signal("TERM");
+    let (success, log) = runtime.wait().await;
+    assert!(success, "{log}");
+    let reloading = find(&log, "reloading the PHP workers");
+    assert_eq!(reloading.len(), 1, "{log}");
+    assert_eq!(reloading[0]["level"], "INFO", "{log}");
+    assert_eq!(reloading[0]["signal"], "SIGHUP", "{log}");
+    let stopped = find(&log, "worker stopped for the reload");
+    assert_eq!(stopped.len(), 1, "{log}");
+    assert_eq!(stopped[0]["worker"].to_string(), first.text(), "{log}");
+    let replaced = find(&log, "worker replaced");
+    assert_eq!(replaced.len(), 1, "{log}");
+    assert_eq!(replaced[0]["replacement"].to_string(), fresh, "{log}");
+}

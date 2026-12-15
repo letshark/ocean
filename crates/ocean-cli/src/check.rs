@@ -19,7 +19,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use ocean_analyzer::levels::Levels;
-use ocean_analyzer::{Analyzer, Diagnostic, Project, Tool};
+use ocean_analyzer::{Analyzer, Diagnostic, Project, Tool, without_repeated_parse_errors};
 
 use crate::config::Config;
 use crate::report::{self, Format, Reported};
@@ -124,10 +124,12 @@ pub fn levels(root: &Path, profile: Option<&str>) -> Result<Levels, Failure> {
         .map_err(|error| Failure(error.to_string()))
 }
 
-/// `diagnostics` as `levels` report them, in order (file, place, code,
-/// message); those a level allows are left out.
+/// `diagnostics`, of both tools on one project, as `levels` report them,
+/// in order (file, place, code, message); those a level allows are left
+/// out, and so is the linter's report of a parse error the analysis
+/// reports too.
 pub fn reported(levels: &Levels, diagnostics: Vec<Diagnostic>) -> Vec<Reported> {
-    let mut reported: Vec<Reported> = diagnostics
+    let mut reported: Vec<Reported> = without_repeated_parse_errors(diagnostics)
         .into_iter()
         .filter_map(|diagnostic| Some((levels.outcome(&diagnostic)?, diagnostic)))
         .collect();

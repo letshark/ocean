@@ -9,10 +9,37 @@ use ocean_analyzer::levels::{known_codes, switched_off};
 use ocean_analyzer::{Analysis, Analyzer, Diagnostic, Lint, Project, Range, Severity, Tool};
 
 use super::command::build_id;
-use super::{Options, Problem, SIZE_RULES, compile, is_size_report};
+use super::{CODES, Options, Problem, SIZE_RULES, compile, is_size_report};
 
 fn repository() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+#[test]
+fn every_code_the_compiler_writes_is_listed_and_no_check_s() {
+    let sources = [
+        include_str!("mod.rs"),
+        include_str!("graph.rs"),
+        include_str!("routes.rs"),
+    ];
+    let mut written: Vec<&str> = sources
+        .iter()
+        .flat_map(|source| source.split("Problem::new(").skip(1))
+        .map(|call| {
+            call.trim_start()
+                .strip_prefix('"')
+                .and_then(|rest| rest.split('"').next())
+                .expect("a code written as a string literal")
+        })
+        .collect();
+    written.sort_unstable();
+    written.dedup();
+    assert_eq!(written, CODES);
+    // A level set for a check's code never reaches one of the compiler's.
+    let known = known_codes();
+    for code in CODES {
+        assert!(!known.contains(&code), "{code} is a check's too");
+    }
 }
 
 fn analyze(workspace: &Path, paths: &[&str], includes: Vec<String>) -> Analysis {

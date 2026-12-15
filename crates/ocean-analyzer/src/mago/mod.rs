@@ -196,6 +196,53 @@ pub const OFF: [&str; 3] = [
     "literal-named-argument",
 ];
 
+/// The codes of a file the parser cannot read: `syntax` (the lexer's) and
+/// `parse`. The analysis and the linter parse each file alike, so both
+/// report them.
+const PARSE_CODES: [&str; 2] = ["syntax", "parse"];
+
+/// Codes that are always errors, whatever `ocean.toml` says, so a level
+/// for one is refused (ADR-0002): the parser's ([`PARSE_CODES`]) and the
+/// linter's semantic check (`semantics`), which are no rule's;
+/// `no-missing-format-argument`, a linter rule at Mago's error level whose
+/// report is a call that throws `ArgumentCountError`, as the analysis's
+/// `too-few-arguments` is; and Ocean's own errors.
+pub const ALWAYS_ERRORS: [&str; 7] = [
+    PARSE_CODES[0],
+    PARSE_CODES[1],
+    "semantics",
+    "no-missing-format-argument",
+    rules::INVALID_ALLOW,
+    pragmas::COMMENT_PRAGMA,
+    model::MISPLACED_ATTRIBUTE,
+];
+
+/// `diagnostics` of both tools on one project, without the linter's
+/// [`PARSE_CODES`] reports of a file the analysis reports one of them in:
+/// the same parser's errors, which would be reported twice.
+#[must_use]
+pub fn without_repeated_parse_errors(diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    let is_parse = |diagnostic: &Diagnostic| {
+        diagnostic
+            .code
+            .as_deref()
+            .is_some_and(|code| PARSE_CODES.contains(&code))
+    };
+    let unparsed: std::collections::BTreeSet<String> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.tool == Tool::Analyze && is_parse(diagnostic))
+        .map(|diagnostic| diagnostic.file.clone())
+        .collect();
+    diagnostics
+        .into_iter()
+        .filter(|diagnostic| {
+            !(diagnostic.tool == Tool::Lint
+                && is_parse(diagnostic)
+                && unparsed.contains(&diagnostic.file))
+        })
+        .collect()
+}
+
 /// The codes of this Mago version, as `ocean.toml` meets them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Codes {
@@ -436,9 +483,72 @@ mod tests {
     use mago_span::{Position, Span};
 
     use super::{
-        AnyRule, OFF, codes, is_string_literal, linter_settings, locate, relative, switch_off,
+        ALWAYS_ERRORS, AnyRule, OFF, codes, is_string_literal, linter_settings, locate, relative,
+        switch_off, without_repeated_parse_errors,
     };
-    use crate::{Analyzer, CheckError, Project, Range, Tool};
+    use crate::{Analyzer, CheckError, Diagnostic, Project, Range, Severity, Tool};
+
+    #[test]
+    fn the_codes_that_are_always_errors_are_mago_s_and_ocean_s() {
+        let codes = codes();
+        // A linter rule Ocean runs.
+        assert!(codes.rules.contains(&"no-missing-format-argument"));
+        // No rule's, nor the analyzer's: not reported as codes to set.
+        for code in ["syntax", "parse", "semantics"] {
+            assert!(!codes.reported.contains(&code), "{code}");
+            assert!(!codes.not_run.contains(&code), "{code}");
+        }
+        // Ocean's own, which no Mago code is.
+        for code in &ALWAYS_ERRORS[4..] {
+            assert!(!codes.reported.contains(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn the_linter_s_parse_errors_go_where_the_analysis_reports_them() {
+        let report = |tool: Tool, code: &str, file: &str| Diagnostic {
+            tool,
+            severity: Severity::Error,
+            code: Some(code.to_owned()),
+            message: String::new(),
+            file: file.to_owned(),
+            range: Range::default(),
+            labels: Vec::new(),
+            help: None,
+            notes: Vec::new(),
+        };
+        let kept = without_repeated_parse_errors(vec![
+            report(Tool::Analyze, "parse", "src/A.php"),
+            report(Tool::Lint, "parse", "src/A.php"),
+            report(Tool::Lint, "syntax", "src/A.php"),
+            report(Tool::Lint, "semantics", "src/A.php"),
+            report(Tool::Lint, "no-eval", "src/A.php"),
+            report(Tool::Analyze, "syntax", "src/B.php"),
+            report(Tool::Lint, "parse", "src/B.php"),
+            report(Tool::Lint, "parse", "src/C.php"),
+        ]);
+        let kept: Vec<(Tool, &str, &str)> = kept
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.tool,
+                    diagnostic.code.as_deref().unwrap_or_default(),
+                    diagnostic.file.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                (Tool::Analyze, "parse", "src/A.php"),
+                (Tool::Lint, "semantics", "src/A.php"),
+                (Tool::Lint, "no-eval", "src/A.php"),
+                (Tool::Analyze, "syntax", "src/B.php"),
+                // The analysis reports nothing of C: the linter's stays.
+                (Tool::Lint, "parse", "src/C.php"),
+            ]
+        );
+    }
 
     #[test]
     fn every_rule_ocean_switches_off_does_not_run() {

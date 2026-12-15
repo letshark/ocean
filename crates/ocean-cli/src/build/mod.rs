@@ -52,6 +52,26 @@ pub fn is_size_report(diagnostic: &Diagnostic) -> bool {
             .is_some_and(|code| SIZE_RULES.contains(&code))
 }
 
+/// The codes of the compiler's [`Problem`]s. Each is always an error, so
+/// `ocean.toml` refuses a level for one. Sorted.
+pub const CODES: [&str; 15] = [
+    "dependency-cycle",
+    "duplicate-binding",
+    "duplicate-route",
+    "invalid-binding",
+    "invalid-env",
+    "invalid-route",
+    "no-route",
+    "reserved-namespace",
+    "route-action",
+    "route-argument",
+    "route-parameter",
+    "shared-state",
+    "unbound-interface",
+    "unbuildable-class",
+    "unbuildable-parameter",
+];
+
 /// The Request class an Action or a service may ask for.
 const REQUEST: &str = "Ocean\\Http\\Request";
 

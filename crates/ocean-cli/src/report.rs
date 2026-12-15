@@ -15,8 +15,10 @@
 //!     "severity": "error" | "warning",   what it is after ocean.toml
 //!     "level": "error" | "warning" | "help" | "note",
 //!                                        what the check reported; at
-//!                                        "error", ocean.toml cannot
-//!                                        lower it
+//!                                        "error", ocean.toml lowers it
+//!                                        only for a rule of Mago's
+//!                                        linter, by the rule's code
+//!                                        ("tool": "lint")
 //!     "code": string | null,
 //!     "message": string,
 //!     "file": string,                    relative to the root, `/`;

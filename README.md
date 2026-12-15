@@ -111,11 +111,16 @@ A code's level in `[build.lints]` comes first, then the selected
 profile's `warnings`, then `[build]`'s. Codes are Ocean's lints and
 Mago's codes; an unknown one is an error that names the closest known
 code, and a Mago linter rule that does not run in Ocean (`file-name`,
-for one) cannot be given a level.
+for one) cannot be given a level. Neither can a code that is always an
+error: the parser's (`syntax`, `parse`, `semantics`), Ocean's
+(`invalid-allow`, ..., and the problems `sea build` reports), and
+`no-missing-format-argument`, a linter rule for a call such as
+`sprintf` given fewer values than placeholders, which throws.
 
 Mago's linter reports some of its rules at error level: the size rules
 (`too-many-methods`, `excessive-parameter-list`, ...) and rules such as
-`no-eval` and `no-literal-password`. Such a rule takes its code's level
+`no-eval` and `no-literal-password`. Such a rule, but
+`no-missing-format-argument`, takes its code's level
 in `[build.lints]`, whatever Mago's level; without one it stays an
 error, and `warnings` does not lower it. A constructor with more than
 five parameters, common in a class the container builds, is reported

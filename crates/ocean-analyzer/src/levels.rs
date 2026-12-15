@@ -7,6 +7,8 @@
 //! `ocean.toml` sets one, applies whatever Mago's level for it (Mago
 //! reports `too-many-methods`, `no-eval` and others as errors); without
 //! one, it stays an error, and the warnings' level does not lower it.
+//! Some codes are always errors ([`always_errors`]): `ocean.toml` refuses
+//! a level for one.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -137,6 +139,9 @@ pub enum CodeError {
         /// Mago leaving it off.
         by_ocean: bool,
     },
+    /// A code that is always an error ([`always_errors`], or a problem of
+    /// `sea build`'s compiler).
+    AlwaysError { code: String },
 }
 
 impl fmt::Display for CodeError {
@@ -165,15 +170,19 @@ impl fmt::Display for CodeError {
                     "a Mago rule that Mago leaves off and Ocean does not turn on"
                 }
             ),
+            Self::AlwaysError { code } => {
+                write!(f, "`{code}` is always an error, so its level cannot be set")
+            }
         }
     }
 }
 
 impl std::error::Error for CodeError {}
 
-/// Every code a check can report and `ocean.toml` can set: Mago's
-/// analyzer codes and the linter rules Ocean runs, as the pinned Mago
-/// version has them, and Ocean's lints. Sorted.
+/// Every code a check can report and `ocean.toml` names: Mago's analyzer
+/// codes and the linter rules Ocean runs, as the pinned Mago version has
+/// them, and Ocean's lints. Sorted. Those of [`always_errors`] among them
+/// cannot be set.
 #[must_use]
 pub fn known_codes() -> Vec<&'static str> {
     let mut codes = mago::codes().reported;
@@ -198,12 +207,25 @@ pub fn switched_off() -> &'static [&'static str] {
     &mago::OFF
 }
 
+/// The codes of the checks that are always errors, whatever `ocean.toml`
+/// says (ADR-0002): the parser's, `no-missing-format-argument`, and
+/// Ocean's own errors, such as `invalid-allow`.
+#[must_use]
+pub fn always_errors() -> &'static [&'static str] {
+    &mago::ALWAYS_ERRORS
+}
+
 /// Whether `ocean.toml` can set `code`, and if not, why.
 ///
 /// # Errors
 ///
-/// [`CodeError`] when no check reports `code`.
+/// [`CodeError`] when no check reports `code`, or it is always an error.
 pub fn check_code(code: &str) -> Result<(), CodeError> {
+    if always_errors().contains(&code) {
+        return Err(CodeError::AlwaysError {
+            code: code.to_owned(),
+        });
+    }
     let known = known_codes();
     if known.contains(&code) {
         return Ok(());
@@ -220,10 +242,11 @@ pub fn check_code(code: &str) -> Result<(), CodeError> {
         .map(|(_, new)| *new);
     // Close: at most a third of the name differs (two typos in
     // `unused-result`), and at least one edit is allowed. Only codes that
-    // are reported are suggested.
+    // are reported and can be set are suggested.
     let limit = (code.chars().count() / 3).max(1);
     let closest = known
         .into_iter()
+        .filter(|candidate| !always_errors().contains(candidate))
         .map(|candidate| (distance(code, candidate), candidate))
         .filter(|(distance, _)| *distance <= limit)
         .min()
@@ -423,6 +446,52 @@ mod tests {
             Err(CodeError::Unknown { closest, .. }) => assert_ne!(closest, Some("file-name")),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_code_that_is_always_an_error_is_refused_and_never_suggested() {
+        assert_eq!(
+            check_code("no-missing-format-argument").map_err(|error| error.to_string()),
+            Err(
+                "`no-missing-format-argument` is always an error, so its level cannot be set"
+                    .to_owned()
+            )
+        );
+        for code in always_errors() {
+            assert_eq!(
+                check_code(code),
+                Err(CodeError::AlwaysError {
+                    code: (*code).to_owned()
+                })
+            );
+            assert!(
+                Levels::new(
+                    Level::Deny,
+                    BTreeMap::from([((*code).to_owned(), Level::Allow)])
+                )
+                .is_err()
+            );
+        }
+        // Rather than an unrelated code (`invalid-throw`).
+        assert_eq!(
+            check_code("invalid-allow"),
+            Err(CodeError::AlwaysError {
+                code: "invalid-allow".to_owned()
+            })
+        );
+        match check_code("no-missing-format-argumen") {
+            Err(CodeError::Unknown { closest, .. }) => {
+                assert_ne!(closest, Some("no-missing-format-argument"));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Still a rule that runs, reported and kept an error.
+        let levels = Levels::new(Level::Allow, BTreeMap::new()).expect("no codes");
+        let report = Diagnostic {
+            tool: Tool::Lint,
+            ..diagnostic(Severity::Error, "no-missing-format-argument")
+        };
+        assert_eq!(levels.outcome(&report), Some(Outcome::Error));
     }
 
     #[test]

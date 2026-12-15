@@ -42,7 +42,7 @@ const ALLOW_ATTRIBUTE: &str = "Ocean\\Lint\\Allow";
 
 /// The code of an `#[Allow]` Ocean refuses: its lint is not written as a
 /// string literal. Mago checks the rest of the attribute's types.
-const INVALID_ALLOW: &str = "invalid-allow";
+pub(super) const INVALID_ALLOW: &str = "invalid-allow";
 
 /// Mago's own codes for a discarded call to a `#[\NoDiscard]` function or
 /// method.

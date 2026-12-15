@@ -20,7 +20,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use ocean_analyzer::levels::{Level, Levels};
+use ocean_analyzer::levels::{CodeError, Level, Levels, check_code};
+
+use crate::build;
 
 /// The profiles `ocean.toml` may set and `--profile` may select.
 pub const PROFILES: &[&str] = &["dev"];
@@ -144,8 +146,9 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// [`ConfigError`] for an unknown profile or an unknown lint in
-    /// `[build.lints]`, with the closest known one or its new name.
+    /// [`ConfigError`] for an unknown profile, or a lint in
+    /// `[build.lints]` that is unknown (with the closest known one or its
+    /// new name), does not run, or is always an error.
     pub fn levels(&self, profile: Option<&str>) -> Result<Levels, ConfigError> {
         if let Some(name) = profile
             && !PROFILES.contains(&name)
@@ -159,6 +162,17 @@ impl Config {
             .and_then(|name| self.profiles.get(name).copied().flatten())
             .or(self.warnings)
             .unwrap_or(Level::Deny);
+        // The compiler's codes, in order with the checks': `sea build`'s
+        // problems are always errors.
+        for code in self.codes.keys() {
+            if build::CODES.contains(&code.as_str()) {
+                return Err(invalid(format!(
+                    "[build.lints] {}",
+                    CodeError::AlwaysError { code: code.clone() }
+                )));
+            }
+            check_code(code).map_err(|error| invalid(format!("[build.lints] {error}")))?;
+        }
         Levels::new(warnings, self.codes.clone())
             .map_err(|error| invalid(format!("[build.lints] {error}")))
     }
@@ -290,6 +304,30 @@ mod tests {
         assert_eq!(
             levels("", Some("prod")),
             Err("ocean.toml: unknown profile `prod` (known: dev)".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_code_that_is_always_an_error_takes_no_level() {
+        let levels = |text: &str| {
+            Config::parse(text)
+                .expect("valid")
+                .levels(None)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        };
+        for code in ["duplicate-route", "invalid-allow", "parse"] {
+            assert_eq!(
+                levels(&format!("[build.lints]\n{code} = \"warn\"\n")),
+                Err(format!(
+                    "ocean.toml: [build.lints] `{code}` is always an error, so its level cannot be set"
+                ))
+            );
+        }
+        // In order with the other codes.
+        assert_eq!(
+            levels("[build.lints]\naaa = \"warn\"\nduplicate-route = \"warn\"\n"),
+            Err("ocean.toml: [build.lints] unknown lint `aaa`".to_owned())
         );
     }
 }

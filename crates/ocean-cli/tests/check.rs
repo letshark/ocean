@@ -170,6 +170,82 @@ fn a_linter_rule_mago_reports_as_an_error_takes_its_code_s_level() {
     );
 }
 
+/// A `sprintf` given fewer values than its placeholders: Mago's linter
+/// reports `no-missing-format-argument`, and PHP throws
+/// `ArgumentCountError` at the call.
+const FORMAT: &str = "<?php\n\ndeclare(strict_types=1);\n\nnamespace App;\n\nfunction label(string $a): string\n{\n    return sprintf('%s and %s', $a);\n}\n";
+
+#[test]
+fn a_code_that_is_always_an_error_takes_no_level() {
+    let (code, out, _) = sea(
+        &application(
+            "format",
+            &[
+                ("src/Label.php", FORMAT),
+                ("ocean.toml", "[build]\nwarnings = \"allow\"\n"),
+            ],
+        ),
+        &[],
+    );
+    assert_eq!(code, Some(1), "{out}");
+    assert!(
+        out.starts_with("error[no-missing-format-argument]"),
+        "{out}"
+    );
+    assert!(out.ends_with("\n1 error, 0 warnings\n"), "{out}");
+    for (name, lint) in [
+        ("format-allow", "no-missing-format-argument"),
+        ("invalid-allow", "invalid-allow"),
+        ("parse", "parse"),
+        ("route", "duplicate-route"),
+    ] {
+        let root = application(
+            name,
+            &[
+                ("src/Label.php", FORMAT),
+                (
+                    "ocean.toml",
+                    &format!("[build.lints]\n{lint} = \"allow\"\n"),
+                ),
+            ],
+        );
+        assert_eq!(
+            sea(&root, &[]),
+            (
+                Some(2),
+                String::new(),
+                format!(
+                    "sea check: ocean.toml: [build.lints] `{lint}` is always an error, so its level cannot be set\n"
+                )
+            )
+        );
+    }
+}
+
+/// A function whose parameter list does not parse.
+const SYNTAX: &str = "<?php\n\ndeclare(strict_types=1);\n\nnamespace App;\n\nfunction oops(: int\n{\n    return 1;\n}\n";
+
+#[test]
+fn a_parse_error_is_reported_once() {
+    let (code, out, _) = sea(
+        &application("syntax", &[("src/Oops.php", SYNTAX)]),
+        &["--format", "json"],
+    );
+    assert_eq!(code, Some(1), "{out}");
+    let report: Value = serde_json::from_str(&out).expect("JSON");
+    let diagnostics = report["diagnostics"].as_array().expect("an array");
+    assert!(!diagnostics.is_empty(), "{out}");
+    // The analysis's: the linter parses the file alike.
+    for diagnostic in diagnostics {
+        assert_eq!(
+            (&diagnostic["code"], &diagnostic["tool"]),
+            (&Value::from("parse"), &Value::from("analyze")),
+            "{out}"
+        );
+    }
+    assert_eq!(report["errors"], diagnostics.len(), "{out}");
+}
+
 #[test]
 fn what_cannot_run_exits_2() {
     let unknown = application(

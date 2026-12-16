@@ -1465,9 +1465,11 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "mimalloc",
+ "notify",
  "ocean-analyzer",
  "ocean-artifact",
  "serde_json",
+ "tokio",
  "toml",
 ]
 

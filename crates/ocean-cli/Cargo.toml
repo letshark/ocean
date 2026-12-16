@@ -27,5 +27,15 @@ mimalloc = "0.1"
 # The build id (plan step 14); already in the tree through Mago.
 blake3 = "1.8"
 
+# `sea dev` (plan step 15), which runs the runtime and so needs Unix
+# (ADR-0017).
+[target.'cfg(unix)'.dependencies]
+# Watching the application's files; already in the tree through Mago's
+# database, with the same features.
+notify = "8.2"
+# The runtime as a child process, signals, timers and the build on a
+# blocking thread; already in the tree through the runtime.
+tokio = { version = "1", default-features = false, features = ["macros", "process", "rt", "signal", "sync", "time"] }
+
 [lints]
 workspace = true

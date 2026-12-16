@@ -224,6 +224,45 @@ when it wrote the artifact, 1 when the application did not pass, and 2
 when the build cannot run. `tests/apps/hello` is an application and
 the artifact `sea build` writes for it.
 
+## Development: `sea dev`
+
+`sea dev`, run from an application's root, builds it, runs the runtime
+on the artifact, and builds again whenever a file the build reads
+changes:
+
+```sh
+sea dev [--poll] [--out DIR] [--include PATH]... [--runtime PATH] [-- RUNTIME ARGS...]
+sea dev -- --listen=127.0.0.1:8080 --workers=2
+```
+
+Each build is `sea build --profile dev`, with its report. What happens
+next depends on the build id:
+
+| The build | The runtime |
+| --- | --- |
+| wrote the build it serves (only method bodies changed) | reloads its workers (SIGHUP) |
+| wrote another build (routes, constructors, `#[Env]`) | is restarted on it; the port closes while the workers boot |
+| failed | keeps serving the last build that passed |
+
+When no runtime runs (the first build failed, or the runtime
+stopped), the next build that passes starts one.
+
+It watches `src/`, the `--include` paths, `ocean.toml` and
+`vendor/composer/`, which Composer rewrites on every install, update
+and dump; within them, PHP files and directories. Changes are built
+together once 100 ms pass without another. Where the file system does
+not report changes, `--poll` looks for them every 500 ms, reading
+every watched file: under WSL 2 for a project in `/mnt/c`, and in
+Docker Desktop for a directory mounted from Windows or macOS.
+
+The runtime is `--runtime`, or `ocean-runtime` next to `sea`, or the
+one on the `PATH`. It gets `--artifact` (the output), text logs unless
+the arguments after `--` name a format, and those arguments. Ctrl-C,
+SIGTERM or SIGHUP stops `sea dev`, which stops the runtime with
+SIGTERM and waits for it to drain. `sea dev` runs on Linux and macOS,
+like the runtime; on Windows, run it in WSL 2 or Docker. It exits 0
+when stopped, and 2 when it cannot run.
+
 ## Platforms
 
 | Component | Linux | macOS | Windows |

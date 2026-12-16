@@ -6,7 +6,22 @@ use std::process::ExitCode;
 mod build;
 mod check;
 mod config;
+#[cfg(unix)]
+mod dev;
 mod report;
+
+/// `sea dev` runs the runtime, which needs Unix (ADR-0017).
+#[cfg(not(unix))]
+mod dev {
+    pub const USAGE: &str = "sea dev (Linux and macOS)";
+
+    pub fn main(_args: &[String]) -> u8 {
+        eprintln!(
+            "sea dev: the runtime runs on Linux and macOS: on Windows, run sea dev in WSL 2 or Docker"
+        );
+        2
+    }
+}
 
 /// The allocator the `mago` CLI uses: parsing and analysis allocate
 /// heavily, and on the system allocator embedded analysis ran about 2.5
@@ -16,9 +31,10 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn usage() -> String {
     format!(
-        "usage: sea --version\n       {}\n       {}",
+        "usage: sea --version\n       {}\n       {}\n       {}",
         build::command::USAGE,
-        check::USAGE
+        check::USAGE,
+        dev::USAGE
     )
 }
 
@@ -35,6 +51,7 @@ fn main() -> ExitCode {
         }
         [command, rest @ ..] if command == "build" => ExitCode::from(build::command::main(rest)),
         [command, rest @ ..] if command == "check" => ExitCode::from(check::main(rest)),
+        [command, rest @ ..] if command == "dev" => ExitCode::from(dev::main(rest)),
         _ => {
             eprintln!("{}", usage());
             ExitCode::from(2)

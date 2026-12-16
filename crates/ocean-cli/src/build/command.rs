@@ -705,7 +705,14 @@ pub fn main(args: &[String]) -> u8 {
             return 2;
         }
     };
-    match run(&options, Path::new(".")) {
+    show("sea build", &options.out, &run(&options, Path::new(".")))
+}
+
+/// Prints what a build to `out` did, its lines that are not the report
+/// prefixed with `command`, and returns its exit code: 0 when it wrote the
+/// artifact, 1 when gate 1 stopped it, 2 when it could not run.
+pub fn show(command: &str, out: &str, result: &Result<Built, Failure>) -> u8 {
+    match result {
         Ok(Built::Written {
             build,
             routes,
@@ -713,25 +720,24 @@ pub fn main(args: &[String]) -> u8 {
             left,
         }) => {
             if !reported.is_empty() {
-                print!("{}", report::write(Format::Text, &reported));
+                print!("{}", report::write(Format::Text, reported));
             }
             if let Some((old, why)) = left {
                 eprintln!(
-                    "sea build: the old artifact was moved to {} and could not be removed: {why}",
+                    "{command}: the old artifact was moved to {} and could not be removed: {why}",
                     old.display()
                 );
             }
             println!(
-                "built {build} in {}: {routes} {}",
-                options.out,
-                if routes == 1 { "route" } else { "routes" }
+                "built {build} in {out}: {routes} {}",
+                if *routes == 1 { "route" } else { "routes" }
             );
             0
         }
         Ok(Built::Stopped { stop, reported }) => {
-            print!("{}", report::write(Format::Text, &reported));
+            print!("{}", report::write(Format::Text, reported));
             eprintln!(
-                "sea build: {}; nothing was written",
+                "{command}: {}; nothing was written",
                 match stop {
                     Stop::Check => "the application does not pass the check",
                     Stop::Compile => "the application cannot be compiled",
@@ -741,7 +747,7 @@ pub fn main(args: &[String]) -> u8 {
             1
         }
         Err(Failure(reason)) => {
-            eprintln!("sea build: {reason}");
+            eprintln!("{command}: {reason}");
             2
         }
     }

@@ -1,7 +1,8 @@
 //! `sea dev` on an application in a temporary directory, with the runtime
 //! the workspace builds (`target/<profile>/ocean-runtime`, beside `sea`):
 //! a method body changed reloads the workers, a route added restarts the
-//! runtime, a build that fails leaves it serving, and a signal stops both.
+//! runtime, a build that fails leaves it serving, a tree created or
+//! replaced while it runs is watched, and a signal stops both.
 //! Needs `php` on the PATH and the Composer autoloader at the repository
 //! root.
 
@@ -34,6 +35,17 @@ spl_autoload_register(static function (string $class): void {
         require __DIR__ . '/../src/' . str_replace('\\', '/', substr($class, 4)) . '.php';
     }
 });
+";
+
+/// Added to [`AUTOLOAD`], and asked first: `App\X` in
+/// `src/<directory>/X.php` too.
+const IN_A_DIRECTORY: &str = r"
+spl_autoload_register(static function (string $class): void {
+    foreach (glob(__DIR__ . '/../src/*/' . substr($class, 4) . '.php') ?: [] as $file) {
+        require $file;
+        return;
+    }
+}, true, true);
 ";
 
 /// A file the parser cannot read.
@@ -381,6 +393,84 @@ fn polling_sees_a_change_too() {
     let builds = dev.count("built ");
     dev.drain(Duration::from_millis(1500));
     assert_eq!(dev.count("built "), builds, "{}", dev.seen.join("\n"));
+
+    let (status, log) = dev.stop("TERM");
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(status.code(), Some(0), "{log}");
+}
+
+#[test]
+fn a_tree_created_or_replaced_later_is_watched() {
+    let root = application("later");
+    std::fs::remove_dir_all(root.join("src")).expect("src removed");
+    let mut dev = Dev::start(&root, &[]);
+    dev.wait_for_text(0, "; src, vendor/composer once created");
+    dev.wait_for_text(0, "no such path");
+
+    // src created: watched from then on, and built.
+    let mark = dev.mark();
+    write(&root, "src/Hello.php", &action("Hello", "/hello", "one"));
+    dev.wait_for_text(mark, "sea dev: watching src");
+    dev.wait_for_text(mark, "starting the runtime on build");
+    let address = dev.address(mark);
+    answers(&address, "/hello", "one");
+    let mark = dev.mark();
+    write(&root, "src/Hello.php", &action("Hello", "/hello", "two"));
+    dev.wait_for_text(mark, "reloading the PHP workers");
+    answers(&address, "/hello", "two");
+
+    // src replaced at once, as a checkout or a sync does: the watch on the
+    // old one ended with it, so the new one is watched.
+    let mark = dev.mark();
+    std::fs::remove_dir_all(root.join("src")).expect("src removed");
+    write(&root, "src/Hello.php", &action("Hello", "/hello", "three"));
+    dev.wait_for_text(mark, "reloading the PHP workers");
+    answers(&address, "/hello", "three");
+    let mark = dev.mark();
+    write(&root, "src/Hello.php", &action("Hello", "/hello", "four"));
+    dev.wait_for_text(mark, "reloading the PHP workers");
+    answers(&address, "/hello", "four");
+
+    // vendor/composer created in vendor, as `composer dump-autoload` does,
+    // then written again.
+    let mark = dev.mark();
+    write(
+        &root,
+        "vendor/composer/autoload_classmap.php",
+        "<?php\n\nreturn [];\n",
+    );
+    dev.wait_for_text(mark, "sea dev: watching vendor/composer");
+    dev.wait_for_text(mark, "reloading the PHP workers");
+    let mark = dev.mark();
+    write(
+        &root,
+        "vendor/composer/autoload_classmap.php",
+        "<?php\n\nreturn [];\n\n",
+    );
+    dev.wait_for_text(mark, "reloading the PHP workers");
+
+    // A directory with a dot in its name, moved into src and out: a
+    // route added and gone, so the runtime is restarted each time. The
+    // autoloader finds `App\X` in a directory of src too; it is no file a
+    // build reads, so writing it builds nothing.
+    let autoload = AUTOLOAD.replace("REPOSITORY", &repository().to_string_lossy());
+    write(&root, "vendor/autoload.php", &(autoload + IN_A_DIRECTORY));
+    write(
+        &root,
+        "Admin.v2/Admin.php",
+        &action("Admin", "/admin", "admin"),
+    );
+    let mark = dev.mark();
+    std::fs::rename(root.join("Admin.v2"), root.join("src/Admin.v2")).expect("moved in");
+    dev.wait_for_text(mark, "restarting the runtime");
+    let address = dev.address(mark);
+    answers(&address, "/admin", "admin");
+    let mark = dev.mark();
+    std::fs::rename(root.join("src/Admin.v2"), root.join("Admin.v2")).expect("moved out");
+    dev.wait_for_text(mark, "restarting the runtime");
+    let address = dev.address(mark);
+    answers(&address, "/hello", "four");
+    assert_eq!(get(&address, "/admin").map(|(status, _)| status), Some(404));
 
     let (status, log) = dev.stop("TERM");
     let _ = std::fs::remove_dir_all(&root);

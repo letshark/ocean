@@ -249,8 +249,12 @@ stopped), the next build that passes starts one.
 
 It watches `src/`, the `--include` paths, `ocean.toml` and
 `vendor/composer/`, which Composer rewrites on every install, update
-and dump; within them, PHP files and directories. Changes are built
-together once 100 ms pass without another. Where the file system does
+and dump. One that does not exist yet is watched once it is created,
+and one removed or replaced is watched again. Within them, every
+change counts except one to a file that is not PHP; removing such a
+file counts too, because a path that is gone may have been a
+directory. Changes are built together once 100 ms pass without
+another. Where the file system does
 not report changes, `--poll` looks for them every 500 ms, reading
 every watched file: under WSL 2 for a project in `/mnt/c`, and in
 Docker Desktop for a directory mounted from Windows or macOS.

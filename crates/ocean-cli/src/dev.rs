@@ -17,13 +17,16 @@
 //! When the runtime is not running (the first build failed, or it stopped),
 //! the next build that writes an artifact starts it.
 //!
-//! What is watched is what a build reads: `src`, the `--include` paths,
-//! `ocean.toml`, and `vendor/composer`, which Composer rewrites on every
-//! install, update and dump, each as it exists when `sea dev` starts. In
-//! the directories, a change to a PHP file or to a name without an
-//! extension (a directory) counts; the output, and what a build writes
-//! beside it, never. A change starts a build once no other came for
-//! [`QUIET`]; changes during a build start another after it.
+//! What is watched is what a build reads: the trees `src`, the `--include`
+//! paths and `vendor/composer`, which Composer rewrites on every install,
+//! update and dump, and `ocean.toml`. A tree that does not exist is watched
+//! for, through the nearest directory on its way that does, and watched
+//! once it appears; one removed or replaced is watched again. In the trees
+//! every change counts but one to a file that exists and is not PHP: a
+//! path that is gone may have been a directory (`src/Admin.v2`). The
+//! output, and what a build writes beside it, never counts. A change
+//! starts a build once no other came for [`QUIET`]; changes during a build
+//! start another after it.
 //!
 //! `--poll` looks for changes every [`POLL_EVERY`] instead of asking the
 //! kernel, for file systems that do not report them: `/mnt/c` under WSL 2,
@@ -43,7 +46,7 @@
 //! run (arguments, the root, watching, starting the runtime).
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 use std::{fmt, io};
@@ -194,36 +197,68 @@ fn next(serving: Option<&str>, built: Option<&str>) -> Next {
     }
 }
 
-/// What is watched, and how, under `root` (the paths that exist).
-fn watched(root: &Path, includes: &[String]) -> Vec<(PathBuf, RecursiveMode)> {
-    // The root itself only for CONFIG: see `counts`.
-    let mut paths = vec![(root.to_path_buf(), RecursiveMode::NonRecursive)];
-    paths.extend(
-        SOURCES
-            .iter()
-            .map(|source| root.join(source))
-            .chain(includes.iter().map(|include| root.join(include)))
-            .filter(|path| path.exists())
-            .map(|path| (path, RecursiveMode::Recursive)),
-    );
-    paths
+/// What a change that counts is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Change {
+    /// In a tree, or to [`CONFIG`].
+    Within,
+    /// To a tree or a directory on its way: one appeared, went or was
+    /// replaced, so what is watched is looked at again.
+    Layout,
 }
 
-/// Whether a change to `path` may change what a build writes: in the root,
-/// only [`CONFIG`]; elsewhere, a PHP file or a name without an extension,
-/// but for the output `out` and what a build writes beside it. Not the root
-/// itself, whose time changes whenever a build replaces the output.
-fn counts(path: &Path, root: &Path, out: &Path) -> bool {
-    if path == root {
-        return false;
+/// `path` without `.` and `..`, as events name it: `root.join("../lib")`
+/// is reported as `lib` beside the root.
+fn lexical(path: &Path) -> PathBuf {
+    let mut lexical = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                lexical.pop();
+            }
+            other => lexical.push(other),
+        }
     }
-    if path.parent() == Some(root) {
-        return path.file_name().is_some_and(|name| name == CONFIG);
+    lexical
+}
+
+/// The trees a build in `root` with `includes` reads, each once.
+fn trees(root: &Path, includes: &[String]) -> Vec<PathBuf> {
+    let mut trees: Vec<PathBuf> = Vec::new();
+    for tree in SOURCES
+        .iter()
+        .map(|source| root.join(source))
+        .chain(includes.iter().map(|include| root.join(include)))
+        .map(|path| lexical(&path))
+    {
+        if !trees.contains(&tree) {
+            trees.push(tree);
+        }
     }
+    trees
+}
+
+/// How `tree` is watched: itself, recursively, when it exists; otherwise
+/// the nearest directory on its way that exists, not recursively, for it
+/// to appear (none when that is `root`, which is watched so already).
+fn watch_for(tree: &Path, root: &Path) -> Option<(PathBuf, RecursiveMode)> {
+    if tree.exists() {
+        return Some((tree.to_path_buf(), RecursiveMode::Recursive));
+    }
+    tree.ancestors()
+        .skip(1)
+        .find(|dir| dir.is_dir())
+        .filter(|dir| *dir != root)
+        .map(|dir| (dir.to_path_buf(), RecursiveMode::NonRecursive))
+}
+
+/// Whether `path` is the output `out`, in it, or what a build writes beside
+/// it: `.<out>.sea-lock`, `.<out>.sea-build-*`, `.<out>.sea-old-*`.
+fn written(path: &Path, out: &Path) -> bool {
     if path.starts_with(out) {
-        return false;
+        return true;
     }
-    // `.<out>.sea-lock`, `.<out>.sea-build-*`, `.<out>.sea-old-*`.
     if let (Some(parent), Some(name), Some(out_name)) =
         (path.parent(), path.file_name(), out.file_name())
         && Some(parent) == out.parent()
@@ -231,62 +266,227 @@ fn counts(path: &Path, root: &Path, out: &Path) -> bool {
         let mut prefix = OsString::from(".");
         prefix.push(out_name);
         prefix.push(".sea-");
-        if name
+        return name
             .to_string_lossy()
-            .starts_with(&*prefix.to_string_lossy())
-        {
-            return false;
+            .starts_with(&*prefix.to_string_lossy());
+    }
+    false
+}
+
+/// What a change to `path` is, if it may change what a build writes: in
+/// the root, [`CONFIG`]; a tree of `trees` or a directory on its way; in a
+/// tree, anything but a file that exists and is not PHP, as a path that is
+/// gone may have been a directory. Never the root or above it, whose times
+/// change whenever a build replaces the output, nor the output `out` and
+/// what a build writes beside it.
+fn classify(path: &Path, root: &Path, out: &Path, trees: &[PathBuf]) -> Option<Change> {
+    if root.starts_with(path) {
+        return None;
+    }
+    if path.parent() == Some(root) && path.file_name().is_some_and(|name| name == CONFIG) {
+        return Some(Change::Within);
+    }
+    if written(path, out) {
+        return None;
+    }
+    if trees.iter().any(|tree| tree.starts_with(path)) {
+        return Some(Change::Layout);
+    }
+    let in_tree = trees.iter().any(|tree| path.starts_with(tree));
+    let php = path.extension().is_some_and(|extension| extension == "php");
+    (in_tree && (php || !path.is_file())).then_some(Change::Within)
+}
+
+/// What `event` is, if a change that counts: reading a file (the build
+/// reads every one) is none.
+fn change(event: &Event, root: &Path, out: &Path, trees: &[PathBuf]) -> Option<Change> {
+    if matches!(event.kind, EventKind::Access(_)) {
+        return None;
+    }
+    event
+        .paths
+        .iter()
+        .filter_map(|path| classify(path, root, out, trees))
+        .max()
+}
+
+/// Watches `tree`, or the way to it, unless `taken` holds that already:
+/// what it watches, if anything.
+fn watch_tree(
+    watcher: &mut dyn Watcher,
+    tree: &Path,
+    root: &Path,
+    taken: &[PathBuf],
+) -> notify::Result<Option<PathBuf>> {
+    // A directory that goes between the look and the watch: look again,
+    // a few times.
+    let mut gone = None;
+    for _ in 0..3 {
+        let Some((path, mode)) = watch_for(tree, root) else {
+            return Ok(None);
+        };
+        if taken.contains(&path) {
+            return Ok(None);
+        }
+        match watcher.watch(&path, mode) {
+            Ok(()) => return Ok(Some(path)),
+            Err(error) if !path.exists() => gone = Some(error),
+            Err(error) => return Err(error),
         }
     }
-    path.extension().is_none_or(|extension| extension == "php")
+    gone.map_or(Ok(None), Err)
 }
 
-/// Whether `event` is a change that counts: reading a file (the build
-/// reads every one) is none.
-fn is_change(event: &Event, root: &Path, out: &Path) -> bool {
-    !matches!(event.kind, EventKind::Access(_))
-        && event.paths.iter().any(|path| counts(path, root, out))
-}
-
-/// Starts watching `paths`; each change that counts sends `()` on `changes`.
-fn watch(
-    paths: &[(PathBuf, RecursiveMode)],
-    poll: bool,
+/// What `sea dev` watches: the root, for [`CONFIG`] and the trees and
+/// directories that appear in it, and each tree or the way to it.
+struct Watching {
+    watcher: Box<dyn Watcher>,
     root: PathBuf,
-    out: PathBuf,
-    changes: UnboundedSender<()>,
-) -> notify::Result<Box<dyn Watcher>> {
-    let handler = move |event: notify::Result<Event>| match event {
-        Ok(event) => {
-            if is_change(&event, &root, &out) {
-                // Closed only once sea dev stops.
-                let _ = changes.send(());
+    trees: Vec<PathBuf>,
+    /// What is watched besides the root, for the trees.
+    through: Vec<PathBuf>,
+    /// Whether each tree existed at the last look.
+    present: Vec<bool>,
+}
+
+impl Watching {
+    /// Starts watching what a build of `options` in `root` reads; each
+    /// change that counts is sent on `changes`.
+    fn start(
+        options: &Options,
+        root: &Path,
+        changes: UnboundedSender<Change>,
+    ) -> notify::Result<Self> {
+        let trees = trees(root, &options.includes);
+        let handler = {
+            let (root, out, trees) = (
+                root.to_path_buf(),
+                lexical(&root.join(&options.out)),
+                trees.clone(),
+            );
+            move |event: notify::Result<Event>| match event {
+                Ok(event) => {
+                    if let Some(change) = change(&event, &root, &out, &trees) {
+                        // Closed only once sea dev stops.
+                        let _ = changes.send(change);
+                    }
+                }
+                Err(error) => eprintln!("sea dev: watching: {error}"),
+            }
+        };
+        let mut watcher: Box<dyn Watcher> = if options.poll {
+            // Contents compared too: the poll watcher keeps modification
+            // times in whole seconds, so a save in the second of the last
+            // scan would be missed.
+            Box::new(PollWatcher::new(
+                handler,
+                Config::default()
+                    .with_poll_interval(POLL_EVERY)
+                    .with_compare_contents(true),
+            )?)
+        } else {
+            Box::new(RecommendedWatcher::new(handler, Config::default())?)
+        };
+        // The root itself only for CONFIG and the way to the trees: see
+        // `classify`.
+        watcher.watch(root, RecursiveMode::NonRecursive)?;
+        let mut watching = Self {
+            watcher,
+            root: root.to_path_buf(),
+            trees,
+            through: Vec::new(),
+            present: Vec::new(),
+        };
+        watching.look()?;
+        Ok(watching)
+    }
+
+    /// Watches each tree, or the way to it, anew: a watch ends with the
+    /// directory it is on, so one removed or replaced since is not left
+    /// unwatched.
+    fn look(&mut self) -> notify::Result<()> {
+        for path in self.through.drain(..) {
+            // Its directory may be gone, and its watch with it.
+            let _ = self.watcher.unwatch(&path);
+        }
+        self.present.clear();
+        let mut failed = Ok(());
+        for tree in &self.trees {
+            match watch_tree(self.watcher.as_mut(), tree, &self.root, &self.through) {
+                Ok(Some(path)) => self.through.push(path),
+                Ok(None) => {}
+                Err(error) => {
+                    if failed.is_ok() {
+                        failed = Err(error);
+                    }
+                }
+            }
+            self.present.push(tree.exists());
+        }
+        failed
+    }
+
+    /// Looks again, after a change to the trees or the way to them, and
+    /// says which appeared and went.
+    fn refresh(&mut self) {
+        let before = self.present.clone();
+        if let Err(error) = self.look() {
+            eprintln!("sea dev: watching: {error}");
+        }
+        for ((tree, was), is) in self.trees.iter().zip(before).zip(&self.present) {
+            match (was, *is) {
+                (false, true) => println!("sea dev: watching {}", self.name(tree)),
+                (true, false) => println!(
+                    "sea dev: {} is gone: watching for it to be created",
+                    self.name(tree)
+                ),
+                _ => {}
             }
         }
-        Err(error) => eprintln!("sea dev: watching: {error}"),
-    };
-    let mut watcher: Box<dyn Watcher> = if poll {
-        // Contents compared too: the poll watcher keeps modification
-        // times in whole seconds, so a save in the second of the last
-        // scan would be missed.
-        Box::new(PollWatcher::new(
-            handler,
-            Config::default()
-                .with_poll_interval(POLL_EVERY)
-                .with_compare_contents(true),
-        )?)
-    } else {
-        Box::new(RecommendedWatcher::new(handler, Config::default())?)
-    };
-    for (path, mode) in paths {
-        watcher.watch(path, *mode)?;
     }
-    Ok(watcher)
+
+    /// `tree` as the user named it, under the root.
+    fn name(&self, tree: &Path) -> String {
+        tree.strip_prefix(&self.root)
+            .unwrap_or(tree)
+            .display()
+            .to_string()
+    }
+
+    /// Says what is watched, and what will be once created.
+    fn announce(&self, poll: bool) {
+        let names = |present: bool| {
+            self.trees
+                .iter()
+                .zip(&self.present)
+                .filter(|(_, is)| **is == present)
+                .map(|(tree, _)| self.name(tree))
+                .collect::<Vec<_>>()
+        };
+        let mut watched = names(true);
+        watched.push(CONFIG.to_owned());
+        let mut line = format!("sea dev: watching {}", watched.join(", "));
+        let missing = names(false);
+        if !missing.is_empty() {
+            line.push_str("; ");
+            line.push_str(&missing.join(", "));
+            line.push_str(" once created");
+        }
+        if poll {
+            line.push_str("; polling");
+        }
+        println!("{line} (Ctrl-C stops)");
+    }
 }
 
-/// Waits until no change came for [`QUIET`].
-async fn quiet(changes: &mut UnboundedReceiver<()>) {
-    while let Ok(Some(())) = tokio::time::timeout(QUIET, changes.recv()).await {}
+/// Waits until no change came for [`QUIET`]: the largest of `first` and the
+/// changes that came meanwhile.
+async fn quiet(first: Change, changes: &mut UnboundedReceiver<Change>) -> Change {
+    let mut largest = first;
+    while let Ok(Some(change)) = tokio::time::timeout(QUIET, changes.recv()).await {
+        largest = largest.max(change);
+    }
+    largest
 }
 
 /// The runtime's binary: `flag`, or `ocean-runtime` beside `sea`, or on the
@@ -464,48 +664,15 @@ impl Launch<'_> {
     }
 }
 
-/// Starts watching what a build of `options` in `root` reads, and says
-/// what.
-fn start_watching(
-    options: &Options,
-    root: &Path,
-    changes: UnboundedSender<()>,
-) -> Result<Box<dyn Watcher>, Fatal> {
-    let paths = watched(root, &options.includes);
-    let watcher = watch(
-        &paths,
-        options.poll,
-        root.to_path_buf(),
-        root.join(&options.out),
-        changes,
-    )
-    .map_err(|error| Fatal(format!("cannot watch: {error}")))?;
-    let names: Vec<String> = paths
-        .iter()
-        .skip(1)
-        .map(|(path, _)| {
-            path.strip_prefix(root)
-                .unwrap_or(path)
-                .display()
-                .to_string()
-        })
-        .chain([CONFIG.to_owned()])
-        .collect();
-    println!(
-        "sea dev: watching {}{} (Ctrl-C stops)",
-        names.join(", "),
-        if options.poll { ", polling" } else { "" }
-    );
-    Ok(watcher)
-}
-
 /// `sea dev` in `root` until a signal stops it.
 async fn serve(options: &Options, root: &Path) -> Result<(), Fatal> {
     // Before the first build, so Ctrl-C during it stops sea dev cleanly.
     let mut stop = Stop::listen().map_err(|error| Fatal(format!("signals: {error}")))?;
     let (sender, mut changes) = unbounded_channel();
     // Watching before the first build: a change during it is not missed.
-    let _watcher = start_watching(options, root, sender)?;
+    let mut watching = Watching::start(options, root, sender)
+        .map_err(|error| Fatal(format!("cannot watch: {error}")))?;
+    watching.announce(options.poll);
     let launch = Launch {
         program: runtime_program(options.runtime.as_deref()),
         args: options.runtime_args(&root.join(&options.out)),
@@ -547,8 +714,10 @@ async fn serve(options: &Options, root: &Path) -> Result<(), Fatal> {
                     runtime = None;
                     println!("sea dev: the runtime stopped ({status}); the next build starts it");
                 }
-                Some(()) = changes.recv() => {
-                    quiet(&mut changes).await;
+                Some(change) = changes.recv() => {
+                    if quiet(change, &mut changes).await == Change::Layout {
+                        watching.refresh();
+                    }
                     break;
                 }
             }
@@ -605,7 +774,7 @@ pub fn main(args: &[String]) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use notify::event::{AccessKind, CreateKind, ModifyKind};
+    use notify::event::{AccessKind, CreateKind, ModifyKind, RenameMode};
 
     use super::*;
 
@@ -693,99 +862,178 @@ mod tests {
         assert_eq!(next(Some("a"), Some("b")), Next::Restart);
     }
 
+    /// A fresh directory, removed when dropped.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("ocean-sea-dev-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("a directory");
+            Self(path)
+        }
+
+        fn dirs(&self, paths: &[&str]) {
+            for path in paths {
+                std::fs::create_dir_all(self.0.join(path)).expect("a directory");
+            }
+        }
+
+        fn files(&self, paths: &[&str]) {
+            for path in paths {
+                std::fs::write(self.0.join(path), "").expect("a file");
+            }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn what_counts_is_what_a_build_reads() {
-        let root = Path::new("/app");
-        let out = Path::new("/app/build");
+        let scratch = Scratch::new("counts");
+        scratch.dirs(&["src/Orders", "src/Admin.v2", "vendor/composer"]);
+        scratch.files(&[
+            "README.md",
+            "src/notes.txt",
+            "src/.Hello.php.swp",
+            "src/4913",
+            "vendor/autoload.php",
+        ]);
+        let root = scratch.0.as_path();
+        let trees = trees(root, &["../shared".to_owned()]);
+        let out = root.join("build");
+        let at = |path: &str| classify(&lexical(&root.join(path)), root, &out, &trees);
+
+        // In a tree: a PHP file, a directory with a dot in its name or
+        // without, and a path that is gone, which may have been one.
         for path in [
-            "/app/ocean.toml",
-            "/app/src/Hello.php",
-            "/app/src/Orders",
-            "/app/vendor/composer/autoload_classmap.php",
-            "/app/lib/Extra.php",
+            "ocean.toml",
+            "src/Hello.php",
+            "src/Orders",
+            "src/Admin.v2",
+            "src/Gone.v2",
+            "src/gone.txt",
+            "vendor/composer/autoload_classmap.php",
+            "../shared/Extra.php",
         ] {
-            assert!(counts(Path::new(path), root, out), "{path}");
+            assert_eq!(at(path), Some(Change::Within), "{path}");
         }
+        // A tree, or a directory on its way.
+        for path in ["src", "vendor", "vendor/composer", "../shared"] {
+            assert_eq!(at(path), Some(Change::Layout), "{path}");
+        }
+        // The root and above it, the root's other files, a file that
+        // exists and is not PHP, what is on no tree's way, the output.
         for path in [
-            "/app",
-            "/app/README.md",
-            "/app/composer.json",
-            "/app/build",
-            "/app/.build.sea-lock",
-            "/app/src/.Hello.php.swp",
-            "/app/src/notes.txt",
-            "/app/src/build/manifest.json",
-            "/app/out/build/Container.php",
+            "",
+            "..",
+            "README.md",
+            "composer.json",
+            "src/notes.txt",
+            "src/.Hello.php.swp",
+            "src/4913",
+            "vendor/autoload.php",
+            "vendor/bin",
+            "build",
+            "build/Routes.php",
+            ".build.sea-lock",
         ] {
-            let out = if path.starts_with("/app/src/build") {
-                Path::new("/app/src/build")
-            } else if path.starts_with("/app/out") {
-                Path::new("/app/out/build")
-            } else {
-                out
-            };
-            assert!(!counts(Path::new(path), root, out), "{path}");
+            assert_eq!(at(path), None, "{path}");
         }
-        // What a build writes beside an output elsewhere.
-        assert!(!counts(
-            Path::new("/app/out/.build.sea-build-1"),
-            root,
-            Path::new("/app/out/build")
-        ));
+        // An output in a tree, and what a build writes beside one
+        // elsewhere.
+        assert_eq!(
+            classify(
+                &root.join("src/build/manifest.json"),
+                root,
+                &root.join("src/build"),
+                &trees
+            ),
+            None
+        );
+        assert_eq!(
+            classify(
+                &root.join("out/.build.sea-build-1"),
+                root,
+                &root.join("out/build"),
+                &trees
+            ),
+            None
+        );
     }
 
     #[test]
     fn reading_a_file_is_no_change() {
         let root = Path::new("/app");
         let out = Path::new("/app/build");
-        let event = |kind| Event::new(kind).add_path(PathBuf::from("/app/src/Hello.php"));
-        assert!(!is_change(
-            &event(EventKind::Access(AccessKind::Any)),
-            root,
-            out
-        ));
-        assert!(is_change(
-            &event(EventKind::Modify(ModifyKind::Any)),
-            root,
-            out
-        ));
-        assert!(is_change(
-            &event(EventKind::Create(CreateKind::File)),
-            root,
-            out
-        ));
-        assert!(!is_change(
-            &Event::new(EventKind::Modify(ModifyKind::Any))
-                .add_path(PathBuf::from("/app/build/Routes.php")),
-            root,
-            out
-        ));
+        let trees = trees(root, &[]);
+        let of = |kind, paths: &[&str]| {
+            let event = paths.iter().fold(Event::new(kind), |event, path| {
+                event.add_path(PathBuf::from(path))
+            });
+            change(&event, root, out, &trees)
+        };
+        let hello = ["/app/src/Hello.php"];
+        assert_eq!(of(EventKind::Access(AccessKind::Any), &hello), None);
+        assert_eq!(
+            of(EventKind::Modify(ModifyKind::Any), &hello),
+            Some(Change::Within)
+        );
+        assert_eq!(
+            of(EventKind::Create(CreateKind::File), &hello),
+            Some(Change::Within)
+        );
+        assert_eq!(
+            of(
+                EventKind::Modify(ModifyKind::Any),
+                &["/app/build/Routes.php"]
+            ),
+            None
+        );
+        // A tree appearing, by name or by a rename: the largest change of
+        // its paths.
+        assert_eq!(
+            of(EventKind::Create(CreateKind::Folder), &["/app/vendor"]),
+            Some(Change::Layout)
+        );
+        assert_eq!(
+            of(
+                EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+                &["/app/src.old", "/app/src"]
+            ),
+            Some(Change::Layout)
+        );
     }
 
     #[test]
-    fn the_watched_paths_are_those_that_exist() {
-        let root =
-            std::env::temp_dir().join(format!("ocean-sea-dev-watched-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("src")).expect("src");
-        std::fs::create_dir_all(root.join("lib")).expect("lib");
-        let paths = watched(&root, &["lib".to_owned(), "missing".to_owned()]);
-        let _ = std::fs::remove_dir_all(&root);
+    fn a_tree_is_watched_or_the_way_to_it() {
+        let scratch = Scratch::new("watched");
+        scratch.dirs(&["src", "vendor"]);
+        let root = scratch.0.as_path();
+        let trees = trees(root, &["src".to_owned(), "./lib/../lib/extra".to_owned()]);
         assert_eq!(
-            paths
-                .iter()
-                .map(|(path, mode)| (
-                    path.strip_prefix(&root)
-                        .expect("under the root")
-                        .to_path_buf(),
-                    *mode
-                ))
-                .collect::<Vec<_>>(),
+            trees,
             [
-                (PathBuf::new(), RecursiveMode::NonRecursive),
-                (PathBuf::from("src"), RecursiveMode::Recursive),
-                (PathBuf::from("lib"), RecursiveMode::Recursive),
+                root.join("src"),
+                root.join("vendor/composer"),
+                root.join("lib/extra")
             ]
         );
+        assert_eq!(
+            watch_for(&trees[0], root),
+            Some((root.join("src"), RecursiveMode::Recursive))
+        );
+        // Not yet created: the nearest directory on its way, for it to
+        // appear in; none when that is the root, watched already.
+        assert_eq!(
+            watch_for(&trees[1], root),
+            Some((root.join("vendor"), RecursiveMode::NonRecursive))
+        );
+        assert_eq!(watch_for(&trees[2], root), None);
     }
 }

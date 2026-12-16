@@ -155,8 +155,9 @@ async fn the_text_format_is_for_people() {
     assert!(!rest.contains('{') && !rest.contains('"'), "{rest}");
 }
 
-/// SIGHUP reloads the workers: a fresh one answers, and the runtime keeps
-/// serving and still stops cleanly.
+/// SIGHUP reloads the workers: a fresh one, started beside the old one,
+/// answers once it is ready, and the runtime keeps serving and still stops
+/// cleanly.
 #[tokio::test]
 async fn sighup_reloads_the_workers() {
     let runtime = Runtime::start(WORKER, ARGS).await;
@@ -187,7 +188,9 @@ async fn sighup_reloads_the_workers() {
     let stopped = find(&log, "worker stopped for the reload");
     assert_eq!(stopped.len(), 1, "{log}");
     assert_eq!(stopped[0]["worker"].to_string(), first.text(), "{log}");
-    let replaced = find(&log, "worker replaced");
-    assert_eq!(replaced.len(), 1, "{log}");
-    assert_eq!(replaced[0]["replacement"].to_string(), fresh, "{log}");
+    // The reload's worker took the old one's place: no replacement.
+    let booted = find(&log, "the reloaded code booted");
+    assert_eq!(booted.len(), 1, "{log}");
+    assert_eq!(booted[0]["worker"].to_string(), fresh, "{log}");
+    assert!(find(&log, "worker replaced").is_empty(), "{log}");
 }

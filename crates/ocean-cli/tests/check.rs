@@ -246,6 +246,29 @@ fn a_parse_error_is_reported_once() {
     assert_eq!(report["errors"], diagnostics.len(), "{out}");
 }
 
+/// A class both `final` and `abstract`: an error of Mago's semantic check,
+/// which the analysis and the linter both run.
+const SEMANTIC: &str =
+    "<?php\n\ndeclare(strict_types=1);\n\nnamespace App;\n\nfinal abstract class Oops\n{\n}\n";
+
+#[test]
+fn a_semantic_error_is_reported_once() {
+    let (code, out, _) = sea(
+        &application("semantic", &[("src/Oops.php", SEMANTIC)]),
+        &["--format", "json"],
+    );
+    assert_eq!(code, Some(1), "{out}");
+    let report: Value = serde_json::from_str(&out).expect("JSON");
+    let diagnostics = report["diagnostics"].as_array().expect("an array");
+    let semantic: Vec<&Value> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic["code"] == "semantics")
+        .collect();
+    // The analysis's, once.
+    assert_eq!(semantic.len(), 1, "{out}");
+    assert_eq!(semantic[0]["tool"], "analyze", "{out}");
+}
+
 #[test]
 fn what_cannot_run_exits_2() {
     let unknown = application(

@@ -18,7 +18,7 @@ pub mod levels;
 mod mago;
 pub mod model;
 
-pub use mago::{Analyzer, without_repeated_parse_errors};
+pub use mago::{Analyzer, without_repeated_errors};
 
 /// What [`Analyzer::analyze`] finds: the diagnostics, sorted, and the
 /// model of every class of the checked paths, by name.

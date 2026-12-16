@@ -201,16 +201,24 @@ pub const OFF: [&str; 3] = [
 /// report them.
 const PARSE_CODES: [&str; 2] = ["syntax", "parse"];
 
+/// The code of Mago's semantic check (a `final abstract` class, a
+/// duplicate parameter), which the analysis and the linter both run.
+const SEMANTICS: &str = "semantics";
+
+/// The codes both tools report alike, by kind: the parser's, the semantic
+/// check's.
+const SHARED_CODES: [&[&str]; 2] = [&PARSE_CODES, &[SEMANTICS]];
+
 /// Codes that are always errors, whatever `ocean.toml` says, so a level
 /// for one is refused (ADR-0002): the parser's ([`PARSE_CODES`]) and the
-/// linter's semantic check (`semantics`), which are no rule's;
+/// semantic check's ([`SEMANTICS`]), which are no rule's;
 /// `no-missing-format-argument`, a linter rule at Mago's error level whose
 /// report is a call that throws `ArgumentCountError`, as the analysis's
 /// `too-few-arguments` is; and Ocean's own errors.
 pub const ALWAYS_ERRORS: [&str; 7] = [
     PARSE_CODES[0],
     PARSE_CODES[1],
-    "semantics",
+    SEMANTICS,
     "no-missing-format-argument",
     rules::INVALID_ALLOW,
     pragmas::COMMENT_PRAGMA,
@@ -218,28 +226,32 @@ pub const ALWAYS_ERRORS: [&str; 7] = [
 ];
 
 /// `diagnostics` of both tools on one project, without the linter's
-/// [`PARSE_CODES`] reports of a file the analysis reports one of them in:
-/// the same parser's errors, which would be reported twice.
+/// reports of a kind of [`SHARED_CODES`] in a file the analysis reports
+/// that kind in: the same parser's or semantic check's errors, which would
+/// be reported twice.
 #[must_use]
-pub fn without_repeated_parse_errors(diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
-    let is_parse = |diagnostic: &Diagnostic| {
-        diagnostic
-            .code
-            .as_deref()
-            .is_some_and(|code| PARSE_CODES.contains(&code))
+pub fn without_repeated_errors(diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    let kind = |diagnostic: &Diagnostic| {
+        let code = diagnostic.code.as_deref()?;
+        SHARED_CODES.iter().position(|codes| codes.contains(&code))
     };
-    let unparsed: std::collections::BTreeSet<String> = diagnostics
+    let analyzed: std::collections::BTreeSet<(usize, &str)> = diagnostics
         .iter()
-        .filter(|diagnostic| diagnostic.tool == Tool::Analyze && is_parse(diagnostic))
-        .map(|diagnostic| diagnostic.file.clone())
+        .filter(|diagnostic| diagnostic.tool == Tool::Analyze)
+        .filter_map(|diagnostic| Some((kind(diagnostic)?, diagnostic.file.as_str())))
+        .collect();
+    let repeated: Vec<bool> = diagnostics
+        .iter()
+        .map(|diagnostic| {
+            diagnostic.tool == Tool::Lint
+                && kind(diagnostic)
+                    .is_some_and(|kind| analyzed.contains(&(kind, diagnostic.file.as_str())))
+        })
         .collect();
     diagnostics
         .into_iter()
-        .filter(|diagnostic| {
-            !(diagnostic.tool == Tool::Lint
-                && is_parse(diagnostic)
-                && unparsed.contains(&diagnostic.file))
-        })
+        .zip(repeated)
+        .filter_map(|(diagnostic, repeated)| (!repeated).then_some(diagnostic))
         .collect()
 }
 
@@ -484,7 +496,7 @@ mod tests {
 
     use super::{
         ALWAYS_ERRORS, AnyRule, OFF, codes, is_string_literal, linter_settings, locate, relative,
-        switch_off, without_repeated_parse_errors,
+        switch_off, without_repeated_errors,
     };
     use crate::{Analyzer, CheckError, Diagnostic, Project, Range, Severity, Tool};
 
@@ -505,7 +517,7 @@ mod tests {
     }
 
     #[test]
-    fn the_linter_s_parse_errors_go_where_the_analysis_reports_them() {
+    fn the_linter_s_shared_errors_go_where_the_analysis_reports_them() {
         let report = |tool: Tool, code: &str, file: &str| Diagnostic {
             tool,
             severity: Severity::Error,
@@ -517,7 +529,7 @@ mod tests {
             help: None,
             notes: Vec::new(),
         };
-        let kept = without_repeated_parse_errors(vec![
+        let kept = without_repeated_errors(vec![
             report(Tool::Analyze, "parse", "src/A.php"),
             report(Tool::Lint, "parse", "src/A.php"),
             report(Tool::Lint, "syntax", "src/A.php"),
@@ -526,6 +538,10 @@ mod tests {
             report(Tool::Analyze, "syntax", "src/B.php"),
             report(Tool::Lint, "parse", "src/B.php"),
             report(Tool::Lint, "parse", "src/C.php"),
+            report(Tool::Analyze, "semantics", "src/D.php"),
+            report(Tool::Lint, "semantics", "src/D.php"),
+            report(Tool::Lint, "semantics", "src/D.php"),
+            report(Tool::Lint, "parse", "src/D.php"),
         ]);
         let kept: Vec<(Tool, &str, &str)> = kept
             .iter()
@@ -541,11 +557,14 @@ mod tests {
             kept,
             [
                 (Tool::Analyze, "parse", "src/A.php"),
+                // Another kind than the analysis reports in A: it stays.
                 (Tool::Lint, "semantics", "src/A.php"),
                 (Tool::Lint, "no-eval", "src/A.php"),
                 (Tool::Analyze, "syntax", "src/B.php"),
                 // The analysis reports nothing of C: the linter's stays.
                 (Tool::Lint, "parse", "src/C.php"),
+                (Tool::Analyze, "semantics", "src/D.php"),
+                (Tool::Lint, "parse", "src/D.php"),
             ]
         );
     }

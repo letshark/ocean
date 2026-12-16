@@ -12,6 +12,10 @@ declare(strict_types=1);
 //   never-ready   never sends its ready frame
 //   exit-at-boot  exits with 3 before its ready frame
 //   slow-boot     like normal, but waits 300 ms before its ready frame
+//   exit-at-boot-if
+//                 waits 200 ms, then exits with 3 before its ready frame
+//                 while the file the second argument names exists, like
+//                 normal otherwise
 // It announces the build in $build, which the artifact's worker script sets,
 // or "test" when it runs on its own (tests/pool.rs).
 // Routes: /hello, /echo (method header, body unchanged), /pid, /crash (the
@@ -32,7 +36,10 @@ use Ocean\Worker\Frame\ResponseFrame;
 use Ocean\Worker\Frame\StopFrame;
 
 $mode = $argv[1] ?? 'normal';
-if ($mode === 'exit-at-boot') {
+if ($mode === 'exit-at-boot-if') {
+    usleep(200_000);
+}
+if ($mode === 'exit-at-boot' || ($mode === 'exit-at-boot-if' && file_exists($argv[2] ?? ''))) {
     exit(3);
 }
 if ($mode === 'never-ready') {

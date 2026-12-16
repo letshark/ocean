@@ -40,9 +40,51 @@ fn options(size: usize) -> PoolOptions {
 }
 
 async fn start(mode: &str, options: PoolOptions) -> Arc<Pool> {
-    within("the pool start", Pool::start(worker(mode), options))
+    start_command(worker(mode), options).await
+}
+
+async fn start_command(command: WorkerCommand, options: PoolOptions) -> Arc<Pool> {
+    within("the pool start", Pool::start(command, options))
         .await
         .unwrap_or_else(|error| panic!("the pool starts: {error}"))
+}
+
+/// A file whose presence makes the workers of [`failing_while`] fail at
+/// boot, as code that throws there would; removed on drop.
+struct Flag(std::path::PathBuf);
+
+impl Flag {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ocean-pool-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        Self(path)
+    }
+
+    fn raise(&self) {
+        std::fs::write(&self.0, "").expect("the flag written");
+    }
+
+    fn lower(&self) {
+        std::fs::remove_file(&self.0).expect("the flag removed");
+    }
+}
+
+impl Drop for Flag {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Workers that exit at boot while `flag` is raised.
+fn failing_while(flag: &Flag) -> WorkerCommand {
+    let mut command = worker("exit-at-boot-if");
+    command.args.push(flag.0.clone().into());
+    command
 }
 
 fn request(target: &str, body: &'static [u8]) -> Request {
@@ -428,9 +470,9 @@ async fn a_worker_that_answers_another_request_is_replaced() {
     within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
 }
 
-/// A reload replaces every worker with a fresh one: an idle one at once, a
-/// busy one once it has answered, and its request succeeds. A request sent
-/// meanwhile waits for a worker instead of failing.
+/// A reload replaces every worker with a fresh one once the first fresh one
+/// is ready: an idle one at once, a busy one once it has answered, and its
+/// request succeeds.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reload_replaces_every_worker_none_during_a_request() {
     let pool = start("normal", options(2)).await;
@@ -451,8 +493,14 @@ async fn a_reload_replaces_every_worker_none_during_a_request() {
         .expect("the busy worker");
 
     pool.reload();
-    // The first request after the reload already finds a fresh worker: the
-    // idle one is not trusted with one more request.
+    // Once the reload's worker is ready, the idle one is stopped, and the
+    // next request finds the fresh one: the old one is not trusted with
+    // one more.
+    assert!(
+        eventually(|| pool.restart_stats().reload_retirements == 1).await,
+        "{:?}",
+        pool.restart_stats()
+    );
     let fresh: u32 = body_of(&pool, "/pid").await.parse().expect("a pid");
     assert!(
         !before.contains(&fresh),
@@ -480,7 +528,11 @@ async fn a_reload_replaces_every_worker_none_during_a_request() {
         );
         assert!(!pool.idle_pids().contains(pid), "worker {pid} kept");
     }
+    // The reload's worker took the idle one's place: only the busy one was
+    // replaced, and nothing boots after.
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(pool.admitted(), 2);
+    assert_eq!(pool.restart_stats().count, 1, "{:?}", pool.restart_stats());
     within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
 }
 
@@ -498,15 +550,166 @@ async fn a_worker_booting_during_a_reload_is_replaced_too() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     pool.reload();
+    // The replacement is stopped once the reload's worker is ready, which
+    // takes its place.
     assert!(
         eventually(|| pool.restart_stats().reload_retirements == 1
-            && pool.restart_stats().count == 2
+            && pool.restart_stats().count == 1
+            && pool.admitted() == 1
             && pool.idle_pids().len() == 1)
         .await,
         "{:?}",
         pool.restart_stats()
     );
     assert_eq!(body_of(&pool, "/hello").await, "Hello, World!");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(pool.admitted(), 1);
+    within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
+}
+
+/// A reload whose code does not boot stops nothing: the workers keep
+/// serving the code they loaded. A reload after the fix replaces them, and
+/// the pool keeps its size.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_whose_code_does_not_boot_keeps_the_workers() {
+    let flag = Flag::new();
+    let pool = start_command(failing_while(&flag), options(2)).await;
+    let before: HashSet<u32> = pool.idle_pids().into_iter().collect();
+
+    flag.raise();
+    pool.reload();
+    assert!(
+        eventually(|| pool.restart_stats().reload_failures == 1).await,
+        "{:?}",
+        pool.restart_stats()
+    );
+    for _ in 0..4 {
+        let pid: u32 = body_of(&pool, "/pid").await.parse().expect("a pid");
+        assert!(before.contains(&pid), "worker {pid} is not an old one");
+    }
+    assert_eq!(pool.admitted(), 2);
+    assert_eq!(pool.restart_stats().reload_retirements, 0);
+
+    flag.lower();
+    pool.reload();
+    assert!(
+        eventually(|| pool.restart_stats().reload_retirements == 2
+            && pool.idle_pids().len() == 2
+            && pool.idle_pids().iter().all(|pid| !before.contains(pid)))
+        .await,
+        "{:?}, idle {:?}",
+        pool.restart_stats(),
+        pool.idle_pids()
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(pool.admitted(), 2);
+    assert_eq!(pool.restart_stats().reload_failures, 1);
+    within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
+}
+
+/// A worker that ends while a reload's worker boots is replaced, though
+/// that one then fails: a reload's worker takes a place only once it is
+/// ready.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_ending_during_a_failing_reload_is_replaced() {
+    let flag = Flag::new();
+    let pool = start_command(failing_while(&flag), options(2)).await;
+    let killed = pool.idle_pids()[0];
+
+    flag.raise();
+    pool.reload();
+    // The reload's worker takes 200 ms to fail.
+    assert!(signal(killed, "KILL"), "worker {killed} killed");
+    assert!(
+        eventually(|| pool.restart_stats().reload_failures == 1).await,
+        "{:?}",
+        pool.restart_stats()
+    );
+    // The replacement fails too while the flag is up, and retries.
+    flag.lower();
+    assert!(
+        eventually(|| pool.admitted() == 2 && pool.idle_pids().len() == 2).await,
+        "{:?}, idle {:?}",
+        pool.restart_stats(),
+        pool.idle_pids()
+    );
+    assert!(!pool.idle_pids().contains(&killed));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(pool.admitted(), 2);
+    within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
+}
+
+/// A replacement waiting to retry after a failed boot retries as soon as
+/// the workers are reloaded: the code changed, so the backoff it reached
+/// does not hold up the fix. Both workers are gone, so the reload's worker
+/// fills one place only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_retries_a_failing_replacement_at_once() {
+    let flag = Flag::new();
+    let pool = start_command(failing_while(&flag), options(2)).await;
+
+    flag.raise();
+    for killed in pool.idle_pids() {
+        assert!(signal(killed, "KILL"), "worker {killed} killed");
+    }
+    // Pauses of 0.5, 1, 2 and 4 s between attempts: wait for the last.
+    let mut waited = Duration::ZERO;
+    while pool
+        .retry_after()
+        .is_none_or(|after| after < Duration::from_secs(3))
+    {
+        assert!(
+            waited < STEP_TIMEOUT,
+            "no long pause: {:?}",
+            pool.retry_after()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        waited += Duration::from_millis(20);
+    }
+
+    flag.lower();
+    let reloaded = Instant::now();
+    pool.reload();
+    assert!(
+        eventually(|| pool.admitted() == 2 && pool.idle_pids().len() == 2).await,
+        "{:?}, idle {:?}",
+        pool.restart_stats(),
+        pool.idle_pids()
+    );
+    assert!(
+        reloaded.elapsed() < Duration::from_millis(1500),
+        "the pool was short for {:?}",
+        reloaded.elapsed()
+    );
+    within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
+}
+
+/// When every worker is gone and their replacements fail to boot, the fix
+/// and a reload boot both the replacement and the reload's worker, for
+/// one place: one of them is stopped, and the pool keeps its size.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_booted_for_a_place_already_taken_is_stopped() {
+    let flag = Flag::new();
+    let pool = start_command(failing_while(&flag), options(1)).await;
+
+    flag.raise();
+    assert_eq!(body_of(&pool, "/quit").await, "bye");
+    assert!(
+        eventually(|| pool.admitted() == 0 && pool.retry_after().is_some()).await,
+        "the worker stayed"
+    );
+
+    flag.lower();
+    pool.reload();
+    assert!(
+        eventually(|| pool.idle_pids().len() == 1).await,
+        "{:?}",
+        pool.restart_stats()
+    );
+    assert_eq!(body_of(&pool, "/hello").await, "Hello, World!");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(pool.admitted(), 1, "{:?}", pool.restart_stats());
+    assert_eq!(pool.idle_pids().len(), 1);
     within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
 }
 

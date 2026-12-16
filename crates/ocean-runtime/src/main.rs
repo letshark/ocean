@@ -1,7 +1,8 @@
 //! `ocean-runtime`: serves HTTP until SIGTERM or SIGINT, then lets open
 //! connections finish (ADR-0001, ADR-0015). SIGHUP reloads the PHP
-//! workers: each is replaced by a fresh one once it is idle, so the
-//! application's PHP is loaded anew and no request is lost.
+//! workers: once a fresh one has booted, each is replaced by a fresh one
+//! when it is idle, so the application's PHP is loaded anew and no request
+//! is lost; code that does not boot leaves the workers serving.
 
 use std::process::ExitCode;
 use std::sync::Arc;

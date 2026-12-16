@@ -30,10 +30,20 @@
 //! from and stay in the runtime's log format.
 //!
 //! A reload ([`Pool::reload`]) replaces every worker with a fresh one, which
-//! loads the application's PHP anew: each worker started before it is
-//! stopped once it is idle, never during a request, and its watcher starts
-//! the replacement.
+//! loads the application's PHP anew. It starts one worker beside the
+//! others first: the workers started before it are stopped only once it is
+//! ready, each when it is idle, never during a request, and their watchers
+//! start the replacements. If it does not boot, nothing is stopped: the
+//! workers keep serving the code they loaded.
+//!
+//! The pool keeps its size by counting its ready workers: a replacement is
+//! started, and retried, only while the pool has fewer, so the reload's
+//! worker, once ready, takes the place of the first worker to end. One
+//! that boots when the pool has its workers without it, none of them
+//! started before the reload (they were all replaced meanwhile), is
+//! stopped.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -41,7 +51,7 @@ use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
@@ -52,7 +62,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::process::{Child, ChildStderr, Command};
 use tokio::runtime::Handle;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{error, info, warn};
 
@@ -190,6 +200,45 @@ pub struct RestartStats {
     pub memory_retirements: u64,
     /// Workers stopped because a reload asked for fresh ones.
     pub reload_retirements: u64,
+    /// Reloads whose worker did not boot: the others were kept.
+    pub reload_failures: u64,
+}
+
+/// How many workers the pool has, for it to keep its size.
+#[derive(Debug, Default)]
+struct Staff {
+    /// Workers that sent their ready frame and have not ended, by the
+    /// generation they were started under.
+    admitted: BTreeMap<u64, usize>,
+}
+
+impl Staff {
+    fn admitted(&self) -> usize {
+        self.admitted.values().sum()
+    }
+
+    /// Workers started under `generation` or a later one.
+    fn admitted_since(&self, generation: u64) -> usize {
+        self.admitted
+            .range(generation..)
+            .map(|(_, count)| count)
+            .sum()
+    }
+
+    /// A worker being started sent its ready frame.
+    fn admit(&mut self, generation: u64) {
+        *self.admitted.entry(generation).or_default() += 1;
+    }
+
+    /// An admitted worker ended.
+    fn leave(&mut self, generation: u64) {
+        if let Some(count) = self.admitted.get_mut(&generation) {
+            *count -= 1;
+            if *count == 0 {
+                self.admitted.remove(&generation);
+            }
+        }
+    }
 }
 
 /// Why a new worker did not join the pool.
@@ -370,11 +419,12 @@ impl Worker {
         let state = Arc::new(WorkerState::default());
         let (kill, killed) = oneshot::channel();
         let (exit_sender, exited) = oneshot::channel();
-        pool.admitted.fetch_add(1, Ordering::AcqRel);
+        pool.lock_staff().admit(generation);
         tokio::spawn(watch(
             Arc::downgrade(pool),
             child,
             pid,
+            generation,
             stderr,
             Arc::clone(&state),
             killed,
@@ -518,13 +568,23 @@ struct WorkerState {
     /// Set when the runtime sends the stop frame, so the watcher knows the
     /// exit was asked for.
     asked_to_stop: AtomicBool,
+    /// Set, with the pool's staff locked, when the worker no longer counts
+    /// among the pool's: by its watcher once it ended, or by the pool when
+    /// it stops it as one worker too many.
+    counted_out: AtomicBool,
 }
 
-/// Owns a worker process until it ends, then replaces it.
+/// Owns a worker process until it ends, then replaces it, unless the pool
+/// has its workers without it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what a worker's spawn hands its watcher, each piece once"
+)]
 async fn watch(
     pool: Weak<Pool>,
     mut child: Child,
     pid: u32,
+    generation: u64,
     stderr: Option<JoinHandle<()>>,
     state: Arc<WorkerState>,
     killed: oneshot::Receiver<()>,
@@ -564,10 +624,12 @@ async fn watch(
     }
 
     if let Some(pool) = pool {
-        pool.admitted.fetch_sub(1, Ordering::AcqRel);
+        let replace = pool.leave(generation, &state);
         pool.forget_idle(pid);
         let _ = exited.send(());
-        pool.replace(pid, lost_at).await;
+        if replace {
+            pool.replace(pid, lost_at).await;
+        }
     } else {
         let _ = exited.send(());
     }
@@ -578,15 +640,20 @@ pub struct Pool {
     options: PoolOptions,
     idle: Mutex<Vec<Worker>>,
     available: Semaphore,
-    /// Workers that sent their ready frame and have not ended.
-    admitted: AtomicUsize,
+    staff: Mutex<Staff>,
     restarts: Mutex<RestartStats>,
     /// Set while replacements fail to boot; cleared when one succeeds.
     boot_failing: AtomicBool,
     outage: Mutex<Outage>,
-    /// Raised by each reload; a worker started under a lower one is
-    /// stopped when idle.
+    /// Raised by each reload: what a worker started now is started under.
     generation: AtomicU64,
+    /// The latest generation a worker of which is ready: a worker started
+    /// under a lower one is stopped when idle. Changed only with the idle
+    /// list locked.
+    serving: AtomicU64,
+    /// Notified by each reload, so a replacement waiting to retry boots at
+    /// once, on the new code.
+    reloaded: Notify,
 }
 
 impl Pool {
@@ -608,11 +675,13 @@ impl Pool {
             options,
             idle: Mutex::new(Vec::with_capacity(size)),
             available: Semaphore::new(0),
-            admitted: AtomicUsize::new(0),
+            staff: Mutex::new(Staff::default()),
             restarts: Mutex::new(RestartStats::default()),
             boot_failing: AtomicBool::new(false),
             outage: Mutex::new(Outage::default()),
             generation: AtomicU64::new(0),
+            serving: AtomicU64::new(0),
+            reloaded: Notify::new(),
         });
 
         let mut boots = JoinSet::new();
@@ -682,7 +751,7 @@ impl Pool {
     /// Workers that sent their ready frame and have not ended, busy or idle.
     #[must_use]
     pub fn admitted(&self) -> usize {
-        self.admitted.load(Ordering::Acquire)
+        self.lock_staff().admitted()
     }
 
     /// Process ids of the idle, live workers, for diagnostics and tests.
@@ -733,43 +802,129 @@ impl Pool {
     }
 
     /// Parks `worker` in the idle list, or stops it: when the pool shuts
-    /// down, or when it was started before a reload (its watcher then
-    /// starts a fresh one).
+    /// down, or when a worker of a later generation is ready (its watcher
+    /// then starts a fresh one). The first worker of a generation to be
+    /// parked shows that the code it loaded boots: the idle workers of
+    /// earlier ones are stopped then.
     fn put_idle(&self, worker: Worker) {
         if self.available.is_closed() {
             // Shutting down: stop the worker instead of parking it.
             tokio::spawn(worker.stop(DEFAULT_STOP_TIMEOUT));
             return;
         }
-        if worker.generation < self.generation.load(Ordering::Acquire) {
+        let mut idle = self.lock_idle();
+        let serving = self.serving.fetch_max(worker.generation, Ordering::AcqRel);
+        if worker.generation < serving {
+            drop(idle);
             self.retire_for_reload(worker);
             return;
         }
-        self.lock_idle().push(worker);
-        self.available.add_permits(1);
-    }
-
-    /// Has every worker replaced by a fresh one, which loads the
-    /// application's PHP anew: the idle ones now, a busy one once it has
-    /// answered its request, one still booting once it is ready. Each is
-    /// stopped with the stop frame and replaced by its watcher. Nothing
-    /// happens once shutdown started.
-    pub fn reload(&self) {
-        if self.available.is_closed() {
-            return;
-        }
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        let workers = std::mem::take(&mut *self.lock_idle());
-        for _ in &workers {
+        let stale = if worker.generation > serving {
+            let (stale, kept): (Vec<Worker>, Vec<Worker>) = std::mem::take(&mut *idle)
+                .into_iter()
+                .partition(|parked| parked.generation < worker.generation);
+            *idle = kept;
+            stale
+        } else {
+            Vec::new()
+        };
+        idle.push(worker);
+        drop(idle);
+        for _ in &stale {
             // One permit per entry, as in forget_idle: a taker holding one
             // finds the list short and waits again.
             if let Ok(permit) = self.available.try_acquire() {
                 permit.forget();
             }
         }
-        for worker in workers {
+        self.available.add_permits(1);
+        for worker in stale {
             self.retire_for_reload(worker);
         }
+    }
+
+    /// Parks a worker that just booted, unless the pool has its workers
+    /// without it and none of them is to be stopped for a reload: a
+    /// reload's worker and a replacement booted for one place. Then it is
+    /// stopped, and its watcher does not replace it.
+    fn settle(&self, worker: Worker) {
+        let serving = self.serving.load(Ordering::Acquire).max(worker.generation);
+        let mut staff = self.lock_staff();
+        // Counted out here, under the lock, so of two workers booted for
+        // one place only one is stopped.
+        if worker.generation == serving
+            && staff.admitted_since(serving) > self.options.size.get()
+            && !worker.state.counted_out.swap(true, Ordering::AcqRel)
+        {
+            staff.leave(worker.generation);
+            drop(staff);
+            info!(
+                worker = worker.pid,
+                "worker not needed: the pool has its workers"
+            );
+            tokio::spawn(worker.stop(DEFAULT_STOP_TIMEOUT));
+            return;
+        }
+        drop(staff);
+        self.put_idle(worker);
+    }
+
+    /// Has every worker replaced by a fresh one, which loads the
+    /// application's PHP anew. One is started beside the others first; once
+    /// it is ready, the others are stopped with the stop frame and replaced
+    /// by their watchers: the idle ones at once, a busy one once it has
+    /// answered its request, one still booting once it is ready. If it does
+    /// not boot, the others are kept, and it is logged. A replacement
+    /// waiting to retry after a failed boot retries at once. Nothing
+    /// happens once shutdown started.
+    pub fn reload(self: &Arc<Self>) {
+        if self.available.is_closed() {
+            return;
+        }
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.reloaded.notify_waiters();
+        tokio::spawn(Arc::clone(self).boot_reloaded());
+    }
+
+    /// Starts the worker of a reload: the first on the code as it is now.
+    async fn boot_reloaded(self: Arc<Self>) {
+        match Worker::spawn(&self).await {
+            Ok(worker) => {
+                info!(worker = worker.pid, "the reloaded code booted");
+                self.boot_failing.store(false, Ordering::Release);
+                self.settle(worker);
+            }
+            Err(error) => {
+                {
+                    let mut stats = self.restarts.lock().unwrap_or_else(PoisonError::into_inner);
+                    stats.reload_failures += 1;
+                }
+                error!(
+                    %error,
+                    "the reloaded code did not boot: the workers keep serving the code they loaded"
+                );
+            }
+        }
+    }
+
+    /// Counts out a worker that ended, started under `generation`, unless
+    /// the pool already did when it stopped it as one too many. Returns
+    /// whether to look for a replacement: not for that worker, nor once
+    /// shutdown started.
+    fn leave(&self, generation: u64, state: &WorkerState) -> bool {
+        let mut staff = self.lock_staff();
+        if state.counted_out.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        staff.leave(generation);
+        !self.available.is_closed()
+    }
+
+    /// Whether a replacement is still wanted: the pool is open and has
+    /// fewer ready workers than its size. A reload's worker that became
+    /// ready may have taken the place.
+    fn still_short(&self) -> bool {
+        !self.available.is_closed() && self.lock_staff().admitted() < self.options.size.get()
     }
 
     fn retire_for_reload(&self, worker: Worker) {
@@ -820,7 +975,9 @@ impl Pool {
     }
 
     /// Starts a replacement for worker `pid`, retrying with a backoff until
-    /// it is ready or the pool shuts down.
+    /// it is ready, the pool has its workers without it (a reload's worker
+    /// took the place), or the pool shuts down. A reload ends the wait
+    /// between two attempts and resets the backoff: the code changed.
     ///
     /// Boxed with an explicit `Send` type: `replace` starts a worker whose
     /// watcher calls `replace` again, and the compiler cannot infer `Send`
@@ -829,9 +986,19 @@ impl Pool {
         Box::pin(async move {
             let mut backoff = RESPAWN_BACKOFF;
             loop {
-                if self.available.is_closed() {
+                if !self.still_short() {
+                    if !self.available.is_closed() {
+                        info!(
+                            worker = pid,
+                            "worker not replaced: the pool has its workers"
+                        );
+                    }
                     return;
                 }
+                // Listening from before the attempt: a reload during it may
+                // have come after the worker loaded the code.
+                let mut reloaded = std::pin::pin!(self.reloaded.notified());
+                reloaded.as_mut().enable();
                 match Worker::spawn(&self).await {
                     Ok(worker) => {
                         self.boot_failing.store(false, Ordering::Release);
@@ -857,7 +1024,7 @@ impl Pool {
                             stats.count += 1;
                             stats.last = Some(took);
                         }
-                        self.put_idle(worker);
+                        self.settle(worker);
                         return;
                     }
                     Err(error) => {
@@ -874,8 +1041,15 @@ impl Pool {
                             error!(worker = pid, %error, retry_in = ?backoff, "cannot replace the worker");
                         }
                         self.lock_outage().next_attempt = Some(Instant::now() + backoff);
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(MAX_RESPAWN_BACKOFF);
+                        tokio::select! {
+                            () = tokio::time::sleep(backoff) => {
+                                backoff = (backoff * 2).min(MAX_RESPAWN_BACKOFF);
+                            }
+                            () = reloaded.as_mut() => {
+                                info!(worker = pid, "retrying at once: the workers were reloaded");
+                                backoff = RESPAWN_BACKOFF;
+                            }
+                        }
                     }
                 }
             }
@@ -917,6 +1091,10 @@ impl Pool {
 
     fn lock_idle(&self) -> MutexGuard<'_, Vec<Worker>> {
         self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_staff(&self) -> MutexGuard<'_, Staff> {
+        self.staff.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

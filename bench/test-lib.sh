@@ -57,6 +57,40 @@ check_target "--threads=1 --workers=1" \
 check_target "" "ocean-bench${tab}ocean-runtime --listen=0.0.0.0:8080"
 check_target "@ocean-compare-octane" "ocean-compare-octane${tab}"
 
+# The benchmark gate's verdict: its lines and its exit status.
+check_gate() {
+    local expected_status=$1 expected=$2 status=0 actual
+    shift 2
+    actual=$(gate_verdict "$@" < "$here/fixtures/gate.csv") || status=$?
+    if [[ $actual == "$expected" && $status == "$expected_status" ]]; then
+        echo "ok   gate_verdict $*"
+    else
+        printf 'FAIL gate_verdict %s: got (exit %s)\n%s\nwant (exit %s)\n%s\n' \
+            "$*" "$status" "$actual" "$expected_status" "$expected"
+        failed=1
+    fi
+}
+# Within the budget, faster than the other's fastest run, no failure; the
+# median CPU of three runs, not the CPU of the median run by requests.
+check_gate 0 "pass ocean /hello: CPU per request 38.0 us (median of 36.0 38.0 40.0), budget 50 us
+pass ocean /hello: slowest run 26000 requests/s, octane fastest 1350 (19.3x)
+pass ocean /hello: 0 failures over 3 runs" ocean octane /hello 50
+# Over the budget.
+check_gate 1 "FAIL ocean /hello: CPU per request 38.0 us (median of 36.0 38.0 40.0), budget 37 us
+pass ocean /hello: slowest run 26000 requests/s, octane fastest 1350 (19.3x)
+pass ocean /hello: 0 failures over 3 runs" ocean octane /hello 37
+# The other is faster.
+check_gate 1 "pass ocean /hello: CPU per request 38.0 us (median of 36.0 38.0 40.0), budget 50 us
+FAIL ocean /hello: slowest run 26000 requests/s, swoole fastest 86000 (0.3x)
+pass ocean /hello: 0 failures over 3 runs" ocean swoole /hello 50
+# Failures in one run, summed over all.
+check_gate 1 "pass flaky /hello: CPU per request 35.0 us (median of 34.0 35.0 36.0), budget 50 us
+pass flaky /hello: slowest run 29000 requests/s, octane fastest 1350 (21.5x)
+FAIL flaky /hello: 3 failures over 3 runs" flaky octane /hello 50
+# No run on the path, or none of the other.
+check_gate 1 "FAIL /metrics: no run of ocean on /metrics" ocean octane /metrics 50
+check_gate 1 "FAIL /json: no run of octane on /json" ocean octane /json 50
+
 # cgroup counters: the dump script runs under plain sh against a fixture
 # root, as it would inside the container; parse_cgroup reads its output.
 check_cgroup() {

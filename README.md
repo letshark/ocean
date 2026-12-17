@@ -303,6 +303,38 @@ the clock was stepped by more than 50 ms is refused (exit 2). Under
 WSL 2, which steps its clock to follow the host's, stop
 `systemd-timesyncd` first: `sudo systemctl stop systemd-timesyncd`.
 
+### The benchmark gate
+
+v0.1's gate 2: a hello-world Action through the whole stack (compiled
+routes and container, the responder) beats Laravel Octane on Swoole on
+the same host, within a CPU budget per request on one core.
+
+```sh
+docker build -f docker/bench.Dockerfile -t ocean-bench .
+bench/gate.sh --octane=ocean-compare-octane
+```
+
+`ocean-bench` runs the release runtime on the benchmark application,
+`bench/app`, which `sea build` builds in the image. Its PHP runs with
+opcache and the tracing JIT, as every compared stack's does. The
+Octane image is built outside this repository: Laravel 13 with Octane
+on Swoole 6.2.5, with the same PHP image and opcache settings, until
+the cross-stack benchmarks move to `ocean-benchmarks`.
+
+`gate.sh` first checks that both images answer `/hello` and `/json`
+with the bodies in `bench/expected/`. It then measures both in one
+sweep of 3 rounds, each server on one core with one PHP worker. It
+passes on `/hello` when Ocean meets all three conditions:
+- the median of its runs' CPU per request is at most 50 us
+  (`--budget`);
+- its slowest run serves more requests per second than Octane's
+  fastest;
+- none of its runs fails a request.
+
+`/json` is measured and reported, but not judged. `gate.md` holds the
+verdict and the sweep's summary. The exit code is 0 when the gate
+passes and 1 when it fails. The verdict holds for the host it ran on.
+
 ## Platforms
 
 | Component | Linux | macOS | Windows |

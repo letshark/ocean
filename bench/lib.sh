@@ -81,6 +81,62 @@ clock_offset_ms() {
     awk -v real="$(date +%s%N)" '{ printf "%d\n", real / 1e6 - $1 * 1000 }' /proc/uptime
 }
 
+# Reads run.sh CSV rows without their header on stdin and judges the
+# benchmark gate on PATH for configuration NAME against OTHER:
+# - NAME's CPU per request, the median of its runs (the lower middle for
+#   an even count), is at most BUDGET microseconds;
+# - NAME's slowest run serves more requests per second than OTHER's
+#   fastest;
+# - none of NAME's runs had a failure (non-2xx or socket error).
+# Prints one line per criterion, "pass" or "FAIL" first, and returns 1 when
+# any fails, or when NAME or OTHER has no run on PATH.
+#   gate_verdict NAME OTHER PATH BUDGET
+gate_verdict() {
+    awk -F, -v name="$1" -v other="$2" -v path="$3" -v budget="$4" '
+        $2 != path { next }
+        $1 == name {
+            n++
+            cpu[n] = $9 + 0
+            if (n == 1 || $3 + 0 < slowest) slowest = $3 + 0
+            failures += $7 + $8
+        }
+        $1 == other {
+            m++
+            if (m == 1 || $3 + 0 > fastest) fastest = $3 + 0
+        }
+        END {
+            if (n == 0 || m == 0) {
+                printf "FAIL %s: no run of %s on %s\n", path, (n == 0 ? name : other), path
+                exit 1
+            }
+            # Insertion sort; n is small.
+            for (i = 2; i <= n; i++) {
+                for (j = i; j > 1 && cpu[j - 1] > cpu[j]; j--) {
+                    t = cpu[j]; cpu[j] = cpu[j - 1]; cpu[j - 1] = t
+                }
+            }
+            median = cpu[int((n + 1) / 2)]
+            runs = ""
+            for (i = 1; i <= n; i++) runs = runs (i > 1 ? " " : "") sprintf("%.1f", cpu[i])
+            failed = 0
+            ok = median <= budget
+            failed += !ok
+            printf "%s %s %s: CPU per request %.1f us (median of %s), budget %s us\n",
+                (ok ? "pass" : "FAIL"), name, path, median, runs, budget
+            ok = slowest > fastest
+            failed += !ok
+            printf "%s %s %s: slowest run %.0f requests/s, %s fastest %.0f (%.1fx)\n",
+                (ok ? "pass" : "FAIL"), name, path, slowest, other, fastest,
+                (fastest > 0 ? slowest / fastest : 0)
+            ok = failures == 0
+            failed += !ok
+            printf "%s %s %s: %d failures over %d runs\n",
+                (ok ? "pass" : "FAIL"), name, path, failures, n
+            exit (failed > 0)
+        }
+    '
+}
+
 # Reads run.sh CSV rows without their header on stdin (several runs of the
 # same configurations) and prints one Markdown table row per name and path,
 # in order of first appearance:

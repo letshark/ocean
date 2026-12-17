@@ -16,6 +16,7 @@ Status: pre-release. Nothing here is usable yet.
 | `crates/ocean-analyzer/` | Static analysis used by `sea check` and `sea build` |
 | `crates/ocean-artifact/` | The build artifact shared by `sea` and the runtime |
 | `docker/` | CI and development images |
+| `bench/` | The benchmark harness |
 
 ## Requirements
 
@@ -37,8 +38,9 @@ docker build -f docker/ci.Dockerfile .
 
 The build runs `cargo fmt --check`, `cargo clippy` (every warning is an
 error), the Rust tests, `composer validate --strict`, `php -l` on the PHP
-sources and PHPUnit (warnings, notices, deprecations and risky tests
-fail). Any failure fails the build.
+sources, PHPUnit (warnings, notices, deprecations and risky tests
+fail) and the benchmark harness's own tests. Any failure fails the
+build.
 
 PHPUnit runs as the official PHAR, pinned by checksum in
 `docker/ci.Dockerfile`. It is not a Composer dependency, and workers never
@@ -271,6 +273,35 @@ SIGTERM or SIGHUP stops `sea dev`, which stops the runtime with
 SIGTERM and waits for it to drain. `sea dev` runs on Linux and macOS,
 like the runtime; on Windows, run it in WSL 2 or Docker. It exits 0
 when stopped, and 2 when it cannot run.
+
+## Benchmarks
+
+`bench/` measures a server image under load with wrk, both in
+containers pinned to their own CPUs. It reports requests per second,
+p50 and p99 latency, errors, and the CPU time and memory per request of
+the whole server container: the runtime and its PHP workers together,
+read from its cgroup (v1 or v2). The defaults are those of the
+benchmark gate: the server on CPU 0, wrk on CPU 1 with one thread and
+100 kept-alive connections, 10 s of warm-up then 30 s measured per
+path.
+
+```sh
+docker build -f docker/wrk.Dockerfile -t ocean-wrk .
+bench/run.sh --name=ocean --image=ocean-bench --paths="/hello /json"
+bench/sweep.sh --rounds=3 ocean=@ocean-bench other=@OTHER-IMAGE
+```
+
+`run.sh` measures one image once. `sweep.sh` compares configurations
+of one image (`NAME=ARGS`, appended to the base command) or other
+images (`NAME=@IMAGE`), round after round, so a slow drift of the host
+spreads over all of them. It reports each one's median run, its spread
+and its failures. Reports and CSV files go to `bench-results/`.
+
+Results compare only between runs on the same host, which must be idle
+and stay awake. wrk times with the wall clock, so a run during which
+the clock was stepped by more than 50 ms is refused (exit 2). Under
+WSL 2, which steps its clock to follow the host's, stop
+`systemd-timesyncd` first: `sudo systemctl stop systemd-timesyncd`.
 
 ## Platforms
 

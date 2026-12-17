@@ -99,3 +99,6 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && cargo metadata --locked --format-version 1 >/tmp/metadata.json \
     && php docker/licenses.php /tmp/metadata.json ocean-analyzer ocean-cli ocean-runtime
 RUN phpunit
+# The benchmark harness's parsers, against recorded wrk output and cgroup
+# trees (bench/fixtures).
+RUN bash bench/test-lib.sh

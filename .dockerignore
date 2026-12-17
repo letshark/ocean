@@ -4,3 +4,4 @@ target/
 vendor/
 # Documentation is not needed to build.
 /*.md
+bench-results/

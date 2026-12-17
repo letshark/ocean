@@ -1,0 +1,13 @@
+Running 30s test @ http://ocean-bench-server:8080/rust/hello
+  4 threads and 100 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency   738.97us  481.39us  10.22ms   80.86%
+    Req/Sec    32.26k     5.73k   46.79k    70.58%
+  Latency Distribution
+     50%  633.00us
+     75%    0.91ms
+     90%    1.29ms
+     99%    2.50ms
+  3851549 requests in 30.03s, 477.51MB read
+Requests/sec: 128261.61
+Transfer/sec:     15.90MB

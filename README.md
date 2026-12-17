@@ -253,11 +253,16 @@ and dump. One that does not exist yet is watched once it is created,
 and one removed or replaced is watched again. Within them, every
 change counts except one to a file that is not PHP; removing such a
 file counts too, because a path that is gone may have been a
-directory. Changes are built together once 100 ms pass without
-another. Where the file system does
+directory. So editors that write and remove files of their own beside
+the one being edited build more often: vim builds when it opens a file
+and when it quits, as it removes its swap files then. Each such build
+only reloads the workers. Changes are built together once 100 ms pass
+without another. Where the file system does
 not report changes, `--poll` looks for them every 500 ms, reading
 every watched file: under WSL 2 for a project in `/mnt/c`, and in
-Docker Desktop for a directory mounted from Windows or macOS.
+Docker Desktop for a directory mounted from Windows or macOS. It also
+sees a directory change when a file is created or removed in it, so
+with `--poll` creating a file that is not PHP builds too.
 
 The runtime is `--runtime`, or `ocean-runtime` next to `sea`, or the
 one on the `PATH`. It gets `--artifact` (the output), text logs unless

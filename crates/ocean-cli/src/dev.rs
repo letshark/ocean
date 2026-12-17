@@ -310,6 +310,17 @@ fn change(event: &Event, root: &Path, out: &Path, trees: &[PathBuf]) -> Option<C
         .max()
 }
 
+/// Whether `error` is about a path that went while it was looked at, as
+/// the poll watcher reads each one: its removal is a change of its own,
+/// so there is nothing to say.
+fn gone(error: &notify::Error) -> bool {
+    match &error.kind {
+        notify::ErrorKind::PathNotFound => true,
+        notify::ErrorKind::Io(io) => io.kind() == io::ErrorKind::NotFound,
+        _ => false,
+    }
+}
+
 /// Watches `tree`, or the way to it, unless `taken` holds that already:
 /// what it watches, if anything.
 fn watch_tree(
@@ -371,6 +382,7 @@ impl Watching {
                         let _ = changes.send(change);
                     }
                 }
+                Err(error) if gone(&error) => {}
                 Err(error) => eprintln!("sea dev: watching: {error}"),
             }
         };
@@ -1035,5 +1047,15 @@ mod tests {
             Some((root.join("vendor"), RecursiveMode::NonRecursive))
         );
         assert_eq!(watch_for(&trees[2], root), None);
+    }
+
+    #[test]
+    fn a_path_gone_while_looked_at_is_no_error_to_report() {
+        assert!(gone(&notify::Error::io(io::ErrorKind::NotFound.into())));
+        assert!(gone(&notify::Error::path_not_found()));
+        assert!(!gone(&notify::Error::io(
+            io::ErrorKind::PermissionDenied.into()
+        )));
+        assert!(!gone(&notify::Error::generic("inotify")));
     }
 }

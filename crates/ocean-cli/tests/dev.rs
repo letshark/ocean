@@ -48,6 +48,11 @@ spl_autoload_register(static function (string $class): void {
 }, true, true);
 ";
 
+/// What sea dev says before it reloads the workers: after its "built"
+/// line, on the same stream, where the runtime's own "reloading" line may
+/// be read before both.
+const RELOADING: &str = "sea dev: the build is unchanged: reloading the PHP workers";
+
 /// A file the parser cannot read.
 const BROKEN: &str = "<?php\n\ndeclare(strict_types=1);\n\nnamespace App;\n\nfunction oops(: int\n{\n    return 1;\n}\n";
 
@@ -303,10 +308,7 @@ fn a_change_reloads_the_workers_or_restarts_the_runtime() {
     // runtime keeps its port.
     let mark = dev.mark();
     write(&root, "src/Hello.php", &action("Hello", "/hello", "two"));
-    dev.wait_for_text(
-        mark,
-        "sea dev: the build is unchanged: reloading the PHP workers",
-    );
+    dev.wait_for_text(mark, RELOADING);
     answers(&address, "/hello", "two");
     // A build does not set off another: what it reads and writes is no
     // change.
@@ -335,7 +337,7 @@ fn a_change_reloads_the_workers_or_restarts_the_runtime() {
     // Fixed: the build is the one served, so the workers are reloaded.
     let mark = dev.mark();
     std::fs::remove_file(root.join("src/Broken.php")).expect("removed");
-    dev.wait_for_text(mark, "reloading the PHP workers");
+    dev.wait_for_text(mark, RELOADING);
     answers(&address, "/bye", "bye");
 
     let (status, log) = dev.stop("INT");
@@ -388,7 +390,7 @@ fn polling_sees_a_change_too() {
         .open(&file)
         .and_then(|opened| opened.set_modified(modified))
         .expect("the time put back");
-    dev.wait_for_text(mark, "reloading the PHP workers");
+    dev.wait_for_text(mark, RELOADING);
     answers(&address, "/hello", "two");
     let builds = dev.count("built ");
     dev.drain(Duration::from_millis(1500));
@@ -416,7 +418,7 @@ fn a_tree_created_or_replaced_later_is_watched() {
     answers(&address, "/hello", "one");
     let mark = dev.mark();
     write(&root, "src/Hello.php", &action("Hello", "/hello", "two"));
-    dev.wait_for_text(mark, "reloading the PHP workers");
+    dev.wait_for_text(mark, RELOADING);
     answers(&address, "/hello", "two");
 
     // src replaced at once, as a checkout or a sync does: the watch on the
@@ -424,11 +426,11 @@ fn a_tree_created_or_replaced_later_is_watched() {
     let mark = dev.mark();
     std::fs::remove_dir_all(root.join("src")).expect("src removed");
     write(&root, "src/Hello.php", &action("Hello", "/hello", "three"));
-    dev.wait_for_text(mark, "reloading the PHP workers");
+    dev.wait_for_text(mark, RELOADING);
     answers(&address, "/hello", "three");
     let mark = dev.mark();
     write(&root, "src/Hello.php", &action("Hello", "/hello", "four"));
-    dev.wait_for_text(mark, "reloading the PHP workers");
+    dev.wait_for_text(mark, RELOADING);
     answers(&address, "/hello", "four");
 
     // vendor/composer created in vendor, as `composer dump-autoload` does,
@@ -440,14 +442,14 @@ fn a_tree_created_or_replaced_later_is_watched() {
         "<?php\n\nreturn [];\n",
     );
     dev.wait_for_text(mark, "sea dev: watching vendor/composer");
-    dev.wait_for_text(mark, "reloading the PHP workers");
+    dev.wait_for_text(mark, RELOADING);
     let mark = dev.mark();
     write(
         &root,
         "vendor/composer/autoload_classmap.php",
         "<?php\n\nreturn [];\n\n",
     );
-    dev.wait_for_text(mark, "reloading the PHP workers");
+    dev.wait_for_text(mark, RELOADING);
 
     // A directory with a dot in its name, moved into src and out: a
     // route added and gone, so the runtime is restarted each time. The

@@ -15,7 +15,7 @@ Status: pre-release. Nothing here is usable yet.
 | `crates/ocean-cli/` | `sea`, the command-line tool |
 | `crates/ocean-analyzer/` | Static analysis used by `sea check` and `sea build` |
 | `crates/ocean-artifact/` | The build artifact shared by `sea` and the runtime |
-| `docker/` | CI and development images |
+| `docker/` | The CI image, and the production images and their checks |
 | `bench/` | The benchmark harness |
 
 ## Requirements
@@ -294,6 +294,95 @@ the container's health. It speaks plain HTTP only, so a runtime that
 serves HTTPS (`--tls-cert`) cannot be checked with it. A bad flag exits
 2.
 
+## Production images
+
+`docker/production.Dockerfile` builds three images. Until releases
+publish them, build them from this repository:
+
+```sh
+docker build -f docker/production.Dockerfile --target runtime -t ocean:runtime .
+docker build -f docker/production.Dockerfile --target slim -t ocean:slim .
+docker build -f docker/production.Dockerfile --target build -t ocean:build .
+```
+
+| Image | Base | Holds |
+| --- | --- | --- |
+| `runtime` | distroless (`gcr.io/distroless/cc-debian13`) | The runtime, PHP 8.5.12 with its extensions and the libraries they need, opcache and the tracing JIT; no shell, no package manager |
+| `slim` | `debian:trixie-slim` | The same files, with a shell and apt, where one is required in production |
+| `build` | `php:8.5.12-cli-trixie` | PHP, Composer and `sea`, to build an application in |
+
+PHP's binary, its extensions and the shared libraries they load are
+copied from the official PHP image, so the runtime images run exactly
+its PHP and load exactly its modules. `docker/production.ini` holds the
+PHP settings: opcache with the tracing JIT and without checking files
+for changes, errors to stderr and never into a response, and a 256 MB
+memory limit.
+
+An application is built on `build` and copied onto `runtime` (or
+`slim`), into `/app`:
+
+```dockerfile
+FROM ocean:build AS build
+COPY composer.json composer.lock ./
+RUN composer install --no-dev --classmap-authoritative --no-interaction
+COPY src ./src
+RUN composer dump-autoload --no-dev --classmap-authoritative && sea build
+
+FROM ocean:runtime
+COPY --from=build /app/vendor /app/vendor
+COPY --from=build /app/src /app/src
+COPY --from=build /app/build /app/build
+```
+
+The runtime images:
+- run as uid and gid 65532;
+- need no capability;
+- work with a read-only root file system;
+- start one PHP worker per CPU the container may use.
+
+The runtime listens on port 8080. Arguments after the image name
+replace `--artifact=/app/build`, so repeat it with them. `docker stop`
+drains open connections, then stops the workers. The image's health
+check is `ocean-runtime health` on `/readyz`; a runtime given another
+`--listen` port needs a `HEALTHCHECK` with `--address`.
+
+```sh
+docker run --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges -p 8080:8080 my-app
+docker run ... my-app --artifact=/app/build --workers=4 --max-worker-rss=256
+```
+
+`docker/check-image.sh` checks an image built this way, every container
+hardened as above. `docker/app.Dockerfile` builds such an image of
+`docker/app`, which installs Ocean from this checkout instead of
+Packagist:
+
+```sh
+docker build -f docker/app.Dockerfile -t ocean-app .
+docker build -f docker/app.Dockerfile --build-arg OCEAN_RUNTIME=ocean:slim -t ocean-app:slim .
+bash docker/check-image.sh ocean-app
+bash docker/check-image.sh ocean-app:slim --variant=slim
+```
+
+The checks cover:
+1. **PHP:** its version and modules are the official image's, the JIT
+   is on, and it starts without a warning.
+2. **Routes:** each route is answered, and the log holds no PHP warning.
+3. **Users and workers:** the user is numeric and not root, no process
+   runs as root, and there is one worker per CPU.
+4. **Health:** the health check passes, and Docker reports the
+   container healthy.
+5. **Graceful stop:** requests in flight complete, and the container
+   exits with 0.
+6. **Start:** the median start is under 1 s and the p95 under 2 s, from
+   `docker run` to the first answer from PHP.
+7. **Contents:** the size on disk (distroless at most 100 MB), the
+   package count, and, in distroless only, no shell or package manager.
+
+The script exits 0 when every check passes and 1 when one fails.
+
+Every base image is pinned by digest, and no stage names an
+architecture: amd64 and arm64 each build natively from the same file.
+
 ## Benchmarks
 
 `bench/` measures a server image under load with wrk, both in
@@ -368,7 +457,8 @@ natively on Windows.
 
 Pull requests to a version branch run `.github/workflows/ci.yml`: Linux
 through `docker/ci.Dockerfile`, macOS and Windows natively (Windows without
-`ocean-runtime`).
+`ocean-runtime`), and the production images with their checks on amd64
+and arm64 runners.
 
 ## Branches
 

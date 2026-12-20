@@ -33,6 +33,37 @@ jobs:
       - name: Build and test
         run: docker build -f docker/ci.Dockerfile .
 
+  # The production images, each architecture built natively on its own
+  # runner (ADR-0016), and checked on an application built on them.
+  images:
+    name: Production images (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Build ocean:runtime, ocean:slim and ocean:build
+        run: |
+          for target in runtime slim build; do
+            docker build -f docker/production.Dockerfile --target "$target" -t "ocean:$target" .
+          done
+      - name: Build the check application on both
+        run: |
+          docker build -f docker/app.Dockerfile -t ocean-app .
+          docker build -f docker/app.Dockerfile --build-arg OCEAN_RUNTIME=ocean:slim -t ocean-app:slim .
+      - name: Check distroless
+        run: bash docker/check-image.sh ocean-app
+      - name: Check slim
+        run: bash docker/check-image.sh ocean-app:slim --variant=slim
+
   native:
     name: ${{ matrix.name }} (native)
     runs-on: ${{ matrix.os }}

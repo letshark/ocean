@@ -7,14 +7,16 @@ use std::str::FromStr;
 use std::thread;
 use std::time::Duration;
 
+use crate::health;
 use crate::ipc::pool::DEFAULT_REQUEST_TIMEOUT;
 use crate::log;
 
-/// The usage line printed with every argument error.
+/// The usage lines printed with every argument error.
 pub const USAGE: &str = "usage: ocean-runtime --artifact=DIR [--listen=ADDR] [--threads=N] \
      [--drain-timeout=SECONDS] [--log-format=json|text] [--tls-cert=PEM --tls-key=PEM] \
-     [--php=PATH] [--workers=N] [--request-timeout=SECONDS] [--max-worker-rss=MIB] \
-     | --version";
+     [--php=PATH] [--workers=N] [--request-timeout=SECONDS] [--max-worker-rss=MIB]\n       \
+     ocean-runtime health [--address=ADDR] [--path=PATH]\n       \
+     ocean-runtime --version";
 
 const DEFAULT_LISTEN: SocketAddr =
     SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 8080);
@@ -34,6 +36,8 @@ pub enum Command {
     Version,
     /// Serve HTTP until SIGTERM or SIGINT.
     Serve(Config),
+    /// Check a running runtime once, and exit.
+    Health(health::Check),
 }
 
 /// How to serve.
@@ -79,8 +83,8 @@ pub struct WorkerConfig {
 }
 
 impl Command {
-    /// Parses `--version` alone, or the serve flags in [`USAGE`]; anything
-    /// else is an error.
+    /// Parses `--version` alone, `health` and its flags, or the serve
+    /// flags in [`USAGE`]; anything else is an error.
     ///
     /// # Errors
     ///
@@ -92,6 +96,11 @@ impl Command {
             && (only == "--version" || only == "-V")
         {
             return Ok(Self::Version);
+        }
+        if let [first, rest @ ..] = args.as_slice()
+            && first == "health"
+        {
+            return health_check(rest).map(Self::Health);
         }
 
         let cpus = thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
@@ -153,6 +162,29 @@ impl Command {
         };
         Ok(Self::Serve(config))
     }
+}
+
+/// The flags of `health`.
+fn health_check(args: &[String]) -> Result<health::Check, String> {
+    let mut check = health::Check {
+        address: health::DEFAULT_ADDRESS,
+        path: health::DEFAULT_PATH.to_owned(),
+    };
+    for arg in args {
+        match arg.split_once('=') {
+            Some(("--address", value)) => check.address = parse("--address", value)?,
+            Some(("--path", value)) if health::valid_path(value) => {
+                value.clone_into(&mut check.path);
+            }
+            Some(("--path", value)) => {
+                return Err(format!(
+                    "invalid --path {value:?}: expected a path starting with /, in visible ASCII"
+                ));
+            }
+            _ => return Err(format!("unknown argument {arg:?} for health")),
+        }
+    }
+    Ok(check)
 }
 
 fn parse<T: FromStr<Err: std::fmt::Display>>(name: &str, value: &str) -> Result<T, String> {
@@ -301,5 +333,47 @@ mod tests {
             let error = parse_args(&with_artifact).unwrap_err();
             assert!(error.contains(mentions), "{args:?}: {error}");
         }
+    }
+
+    #[test]
+    fn health_checks_readyz_on_the_default_port() {
+        assert_eq!(
+            parse_args(&["health"]),
+            Ok(Command::Health(health::Check {
+                address: "127.0.0.1:8080".parse().unwrap(),
+                path: "/readyz".to_owned(),
+            }))
+        );
+        assert_eq!(
+            parse_args(&["health", "--address=[::1]:9000", "--path=/healthz"]),
+            Ok(Command::Health(health::Check {
+                address: "[::1]:9000".parse().unwrap(),
+                path: "/healthz".to_owned(),
+            }))
+        );
+    }
+
+    #[test]
+    fn health_rejects_bad_input() {
+        for (args, mentions) in [
+            (&["--address=localhost:8080"][..], "invalid --address"),
+            (&["--address=127.0.0.1"], "invalid --address"),
+            (&["--path=readyz"], "invalid --path \"readyz\""),
+            (&["--path=/a b"], "invalid --path"),
+            (&["--path="], "invalid --path"),
+            (
+                &["--artifact=build"],
+                "unknown argument \"--artifact=build\" for health",
+            ),
+            (&["--version"], "unknown argument"),
+            (&["/readyz"], "unknown argument"),
+        ] {
+            let mut health = vec!["health"];
+            health.extend_from_slice(args);
+            let error = parse_args(&health).unwrap_err();
+            assert!(error.contains(mentions), "{args:?}: {error}");
+        }
+        // Only as the first argument.
+        assert!(parse_args(&["--artifact=build", "health"]).is_err());
     }
 }

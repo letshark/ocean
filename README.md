@@ -274,6 +274,26 @@ SIGTERM and waits for it to drain. `sea dev` runs on Linux and macOS,
 like the runtime; on Windows, run it in WSL 2 or Docker. It exits 0
 when stopped, and 2 when it cannot run.
 
+## Health checks
+
+The runtime answers two routes itself, without PHP: `/healthz` with 200
+while it runs, and `/readyz` with 200 once a PHP worker is ready to
+serve, 503 before. An application cannot route either.
+
+`ocean-runtime health` sends one request to a running runtime and exits
+0 on a 200, 1 on anything else, each step within 2 s. It is a container's
+health check where there is no shell or HTTP client:
+
+```sh
+ocean-runtime health [--address=127.0.0.1:8080] [--path=/readyz]
+```
+
+It prints nothing when the check passes, and one line on stderr when it
+fails (`answered 503`, `cannot connect: ...`), which Docker keeps with
+the container's health. It speaks plain HTTP only, so a runtime that
+serves HTTPS (`--tls-cert`) cannot be checked with it. A bad flag exits
+2.
+
 ## Benchmarks
 
 `bench/` measures a server image under load with wrk, both in

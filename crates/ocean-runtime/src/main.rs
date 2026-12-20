@@ -3,6 +3,7 @@
 //! workers: once a fresh one has booted, each is replaced by a fresh one
 //! when it is idle, so the application's PHP is loaded anew and no request
 //! is lost; code that does not boot leaves the workers serving.
+//! `ocean-runtime health` checks a running runtime once ([`health`]).
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use ocean_runtime::ipc::pool::{
     BootError, DEFAULT_STOP_TIMEOUT, Pool, PoolError, PoolOptions, WorkerCommand,
 };
 use ocean_runtime::router::Router;
-use ocean_runtime::{log, tls};
+use ocean_runtime::{health, log, tls};
 use tokio::net::TcpListener;
 use tokio::runtime::Builder;
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -39,6 +40,18 @@ fn main() -> ExitCode {
             }
             serve(&config)
         }
+        // A container's health check: silent when it passes, one line on
+        // stderr, which Docker keeps with the health state, when it fails.
+        Ok(Command::Health(check)) => match health::run(&check, health::TIMEOUT) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(failure) => {
+                eprintln!(
+                    "ocean-runtime health: http://{}{}: {failure}",
+                    check.address, check.path
+                );
+                ExitCode::FAILURE
+            }
+        },
         Err(message) => {
             eprintln!("ocean-runtime: {message}\n{USAGE}");
             ExitCode::from(EXIT_USAGE)

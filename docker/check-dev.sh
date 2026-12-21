@@ -70,7 +70,9 @@ answers() {
         sleep 0.1
     done
 }
-logged() { docker logs "$name" 2>&1 | grep -qF "$1"; }
+# grep reads the whole log: with -q it would stop at the first match, and
+# under pipefail the SIGPIPE docker logs then gets would fail the check.
+logged() { docker logs "$name" 2>&1 | grep -F -- "$1" >/dev/null; }
 
 # 1
 docker run --rm "${as_user[@]}" -v "$work/app:/app" -v "$work/ocean:/ocean:ro" "$image" \

@@ -57,7 +57,9 @@ FROM ${SLIM_IMAGE} AS debian-slim
 FROM ${RUST_IMAGE} AS binaries
 WORKDIR /src
 COPY rust-toolchain.toml ./
-RUN rustup toolchain install
+# The pinned Rust image's rustup installs the toolchain; it does not
+# update itself first.
+RUN rustup set auto-self-update disable && rustup toolchain install
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY src ./src

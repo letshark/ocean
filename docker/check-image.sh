@@ -76,22 +76,25 @@ fail() { echo "FAIL  $*"; failures=$((failures + 1)); }
 check() { local label=$1; shift; if "$@"; then pass "$label"; else fail "$label"; fi; }
 
 scratch=$(mktemp -d)
-hardened=(--read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m --cap-drop ALL
-    --security-opt no-new-privileges)
-containers=()
+# Every container of this run carries its label, so the EXIT trap removes
+# them all however the script ends: a failed start, an early exit, or a
+# signal (INT and TERM exit through it too).
+run_label=ocean.check-image=$$-$RANDOM
 cleanup() {
-    [ ${#containers[@]} -eq 0 ] || docker rm -f "${containers[@]}" >/dev/null 2>&1
+    # A second Ctrl-C would stop the cleanup itself.
+    trap '' INT TERM
+    docker ps -aq --filter "label=$run_label" | xargs -r docker rm -f >/dev/null 2>&1
     rm -rf "$scratch"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+hardened=(--read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m --cap-drop ALL
+    --security-opt no-new-privileges --label "$run_label")
 
-start() {
-    local id
-    id=$(docker run -d "${hardened[@]}" --cpuset-cpus="$cpus" -p 127.0.0.1::8080 "$@" "$image") || return 1
-    containers+=("$id")
-    echo "$id"
-}
-port() { docker port "$1" 8080/tcp | head -1 | sed 's/.*://'; }
+start() { docker run -d "${hardened[@]}" --cpuset-cpus="$cpus" -p 127.0.0.1::8080 "$@" "$image"; }
+# Empty for a container that has stopped.
+port() { docker port "$1" 8080/tcp 2>/dev/null | head -1 | sed 's/.*://'; }
 now_ms() { echo $(($(date +%s%N) / 1000000)); }
 status_of() { curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$1"; }
 
@@ -200,8 +203,7 @@ check "starts in under 1 s: median ${median} ms, p95 ${p95} ms, max $(tail -1 <<
     test "$median" -lt 1000 -a "$p95" -lt 2000
 
 # 6: what the image holds, from its exported file system.
-probe=$(docker create "$image")
-containers+=("$probe")
+probe=$(docker create --label "$run_label" "$image")
 docker export "$probe" >"$scratch/rootfs.tar"
 bytes=$(wc -c <"$scratch/rootfs.tar")
 tar -tf "$scratch/rootfs.tar" >"$scratch/files"

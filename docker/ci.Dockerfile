@@ -60,7 +60,9 @@ COPY --from=phpunit --chmod=755 /phpunit-${PHPUNIT_VERSION}.phar /usr/local/bin/
 RUN echo "${PHPUNIT_SHA256}  /usr/local/bin/phpunit" | sha256sum --check --strict
 WORKDIR /src
 COPY rust-toolchain.toml ./
-RUN rustup toolchain install
+# The pinned Rust image's rustup installs the toolchain; it does not
+# update itself first.
+RUN rustup set auto-self-update disable && rustup toolchain install
 COPY . .
 RUN composer validate --strict
 # Every PHP file under the directories that exist.

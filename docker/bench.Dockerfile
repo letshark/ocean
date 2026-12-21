@@ -30,7 +30,9 @@ COPY --from=rust /usr/local/cargo /usr/local/cargo
 COPY --from=composer /usr/bin/composer /usr/local/bin/composer
 WORKDIR /srv
 COPY rust-toolchain.toml ./
-RUN rustup toolchain install
+# The pinned Rust image's rustup installs the toolchain; it does not
+# update itself first.
+RUN rustup set auto-self-update disable && rustup toolchain install
 COPY . .
 # Ocean's class map, as an application's `composer install` writes it.
 RUN composer dump-autoload --no-dev --classmap-authoritative

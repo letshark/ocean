@@ -63,6 +63,8 @@ jobs:
         run: bash docker/check-image.sh ocean-app
       - name: Check slim
         run: bash docker/check-image.sh ocean-app:slim --variant=slim
+      - name: Check sea dev in the build image
+        run: bash docker/check-dev.sh
 
   native:
     name: ${{ matrix.name }} (native)

@@ -309,7 +309,7 @@ docker build -f docker/production.Dockerfile --target build -t ocean:build .
 | --- | --- | --- |
 | `runtime` | distroless (`gcr.io/distroless/cc-debian13`) | The runtime, PHP 8.5.12 with its extensions and the libraries they need, opcache and the tracing JIT; no shell, no package manager |
 | `slim` | `debian:trixie-slim` | The same files, with a shell and apt, where one is required in production |
-| `build` | `php:8.5.12-cli-trixie` | PHP, Composer and `sea`, to build an application in |
+| `build` | `php:8.5.12-cli-trixie` | PHP, Composer, `sea` and the runtime, to build an application in and to develop one |
 
 PHP's binary, its extensions and the shared libraries they load are
 copied from the official PHP image, so the runtime images run exactly
@@ -382,6 +382,25 @@ The script exits 0 when every check passes and 1 when one fails.
 
 Every base image is pinned by digest, and no stage names an
 architecture: amd64 and arm64 each build natively from the same file.
+
+### Developing in the build image
+
+`build` runs `sea dev` on an application mounted from the host, without
+Rust or PHP installed there. Run it as your own user, so what Composer
+and `sea` write stays yours:
+
+```sh
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/app" ocean:build composer install
+docker run --rm -it --user "$(id -u):$(id -g)" -v "$PWD:/app" -p 8080:8080 \
+  ocean:build sea dev -- --listen=0.0.0.0:8080
+```
+
+The runtime must listen on `0.0.0.0` to be reached through the
+published port. Under Docker Desktop, a directory mounted from Windows
+or macOS does not report changes: add `--poll` after `sea dev`.
+`docker/check-dev.sh` checks this loop on `docker/app`: an edit
+reloads the workers, a new route restarts the runtime, a build that
+fails leaves the last one serving, and `docker stop` exits with 0.
 
 ## Benchmarks
 

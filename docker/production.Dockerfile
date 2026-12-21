@@ -11,8 +11,9 @@
 #   package manager), with the runtime, PHP's binary, its extensions and
 #   their shared libraries, and docker/production.ini. No application.
 # - slim: Debian slim with the same files, and a shell and apt.
-# - build: the official PHP image with sea and Composer, to build an
-#   application in. It runs nothing in production.
+# - build: the official PHP image with Composer, sea and the runtime, to
+#   build an application in and to run `sea dev` on one mounted (below).
+#   It runs nothing in production.
 #
 # Both runtime images run as uid and gid 65532, need no capability, and
 # work with a read-only root file system. An application's image copies
@@ -113,18 +114,25 @@ RUN set -eu; \
         cp -L "$library" "$directory/"; \
     done
 
-# Building an application: PHP as the runtime images have it, Composer
-# and sea. unzip, from Debian over HTTPS, lets Composer unpack packages
-# (the PHP image has no zip extension).
+# Building an application, and developing one: PHP as the runtime images
+# have it, Composer, sea, and the runtime `sea dev` starts beside it.
+# unzip, from Debian over HTTPS, lets Composer unpack packages (the PHP
+# image has no zip extension). COMPOSER_HOME is in /tmp, so Composer runs
+# as any user, such as the host's owner of a mounted application:
+#
+#   docker run --rm -it --user "$(id -u):$(id -g)" -v "$PWD:/app" -p 8080:8080 \
+#     ocean:build sea dev -- --listen=0.0.0.0:8080
 FROM ${PHP_IMAGE} AS build
 RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|' /etc/apt/sources.list.d/debian.sources \
     && apt-get update \
     && apt-get install -y --no-install-recommends unzip=6.0-29+deb13u1 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=composer /usr/bin/composer /usr/local/bin/composer
-COPY --from=binaries /out/sea /usr/local/bin/sea
-ENV COMPOSER_ALLOW_SUPERUSER=1
+COPY --from=binaries /out/sea /out/ocean-runtime /usr/local/bin/
+ENV COMPOSER_ALLOW_SUPERUSER=1 \
+    COMPOSER_HOME=/tmp/composer
 WORKDIR /app
+EXPOSE 8080
 
 # Debian slim and the same files: a shell and apt, for debugging in
 # place. The user and group 65532 are created as distroless has them.

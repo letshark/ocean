@@ -4,7 +4,9 @@ Ocean is a PHP framework driven by a Rust runtime. Applications are written
 in PHP 8.5; Rust handles HTTP, TLS, async I/O and worker supervision, and
 the build checks the code as strictly as the Rust compiler does.
 
-Status: pre-release. Nothing here is usable yet.
+Status: v0.1, the runtime foundation. PHP has no database layer, async
+drivers or views yet, so it is not ready for applications in production.
+`CHANGELOG.md` lists what each release holds.
 
 ## Layout
 

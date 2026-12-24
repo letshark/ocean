@@ -1,0 +1,33 @@
+{
+    "name": "letshark/ocean-image-check",
+    "description": "The application docker/check-image.sh checks the production images with.",
+    "type": "project",
+    "license": "MIT",
+    "require": {
+        "php": "^8.5.12",
+        "letshark/ocean": "^0.1"
+    },
+    "repositories": [
+        {
+            "type": "path",
+            "url": "/ocean",
+            "options": {
+                "symlink": false,
+                "versions": {
+                    "letshark/ocean": "0.1.0"
+                }
+            }
+        },
+        {
+            "packagist.org": false
+        }
+    ],
+    "autoload": {
+        "psr-4": {
+            "App\\": "src/"
+        }
+    },
+    "config": {
+        "sort-packages": true
+    }
+}

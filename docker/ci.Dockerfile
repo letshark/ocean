@@ -1,0 +1,106 @@
+# syntax=docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
+#
+# CI build: fails if formatting, lints, tests, compilation, PHP syntax or
+# composer.json fail.
+#
+#   docker build -f docker/ci.Dockerfile .
+#
+# On a host that cannot reach phar.phpunit.de, put phpunit-13.4.7.phar in
+# a directory and pass it as the `phpunit` stage; the checksum is still
+# verified:
+#
+#   docker build --build-context phpunit=DIR -f docker/ci.Dockerfile .
+
+# Pinned by tag and by the digest of the multi-architecture index
+# (ADR-0016), so a rebuilt tag cannot change the build. Bump a digest in
+# its own commit; the build is the check.
+ARG PHP_IMAGE=php:8.5.12-cli-trixie@sha256:50956f094e90a716d43bea28087d447555ad80510e386ab8c9c10d8c70d781a9
+ARG RUST_IMAGE=rust:1.99.1-slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7
+ARG COMPOSER_IMAGE=composer:2.11.1@sha256:8de2184c6de224f4689e8f80ed5f5edaf0030b6b8b7839a22a2bcb6722ac87d0
+ARG PHPUNIT_VERSION=13.4.7
+ARG PHPUNIT_SHA256=da5986f40f1408a175421587fdbf9339713b29cf7c9abeef395ee0f78ebc1a49
+
+FROM ${RUST_IMAGE} AS rust
+FROM ${COMPOSER_IMAGE} AS composer
+
+# PHPUnit as the official PHAR, a single file with its dependencies
+# inside, so the build does not download 26 packages from GitHub, which
+# some hosts block. Development only: nothing in src/ uses it, and workers
+# never load it. Release signature checked on 2026-11-16: good signature
+# from Sebastian Bergmann, key D840 6D0D 8294 7747 2937 7831 4AA3 9408
+# 6372 C20A. This stage can be replaced with --build-context (see above).
+FROM scratch AS phpunit
+ARG PHPUNIT_VERSION
+ARG PHPUNIT_SHA256
+ADD --checksum=sha256:${PHPUNIT_SHA256} \
+    https://phar.phpunit.de/phpunit-${PHPUNIT_VERSION}.phar /phpunit-${PHPUNIT_VERSION}.phar
+
+# PHP is in the image because the runtime's integration tests spawn real
+# PHP workers.
+FROM ${PHP_IMAGE} AS ci
+# COMPOSER_ROOT_VERSION: .git is not in the build context, so Composer
+# cannot read the version from the branch.
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH \
+    RUSTFLAGS="-D warnings" \
+    COMPOSER_ALLOW_SUPERUSER=1 \
+    COMPOSER_ROOT_VERSION=1.x-dev
+# pipefail, so an error early in a pipe fails the step instead of being
+# hidden behind the last command's exit status.
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+COPY --from=rust /usr/local/rustup /usr/local/rustup
+COPY --from=rust /usr/local/cargo /usr/local/cargo
+COPY --from=composer /usr/bin/composer /usr/local/bin/composer
+# Checked again here, because a --build-context directory bypasses the
+# ADD --checksum of the `phpunit` stage.
+ARG PHPUNIT_VERSION
+ARG PHPUNIT_SHA256
+COPY --from=phpunit --chmod=755 /phpunit-${PHPUNIT_VERSION}.phar /usr/local/bin/phpunit
+RUN echo "${PHPUNIT_SHA256}  /usr/local/bin/phpunit" | sha256sum --check --strict
+WORKDIR /src
+COPY rust-toolchain.toml ./
+# The pinned Rust image's rustup installs the toolchain; it does not
+# update itself first.
+RUN rustup set auto-self-update disable && rustup toolchain install
+COPY . .
+RUN composer validate --strict
+# Every PHP file under the directories that exist.
+RUN dirs=(); for d in src tests; do [[ -d $d ]] && dirs+=("$d"); done; \
+    if (( ${#dirs[@]} )); then \
+        find "${dirs[@]}" -name '*.php' -print0 \
+        | xargs -0 -r -n 1 php -l -d display_errors=stderr >/dev/null; \
+    fi
+# The class map for src/ and tests/php/; no package is downloaded. Before
+# the Rust tests, whose PHP workers load the framework through it.
+# --dev: without an earlier `composer install`, dump-autoload would leave
+# out autoload-dev (tests/php/). --strict-psr fails on a class outside its
+# PSR-4 path (it needs the optimized class map).
+RUN composer dump-autoload --dev --optimize --strict-psr
+# The target cache is keyed per PHP image: crates built against one PHP's
+# headers must not be reused with another's.
+#
+# Cargo decides whether a workspace crate is fresh by comparing its
+# sources' modification times with the cached artifacts. The cache is
+# shared by every build on a host, including builds of other trees (a
+# copy with a deliberate defect, another branch), so a source older than
+# such an artifact would reuse code that is not in this tree. Touching
+# every workspace source first makes the workspace crates always rebuild;
+# third-party crates stay cached, fingerprinted by their versions.
+#
+# Then the licences of every crate the shipped binaries (`sea` and the
+# runtime) and the analyzer they embed are built from: permissive only,
+# MPL-2.0 too for build-time crates (docker/licenses.php, ADR-0008).
+ARG PHP_IMAGE
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target,id=ocean-ci-target-${PHP_IMAGE} \
+    find crates Cargo.toml Cargo.lock -type f -exec touch {} + \
+    && cargo fmt --all --check \
+    && cargo clippy --locked --workspace --all-targets \
+    && cargo test --locked --workspace --no-fail-fast \
+    && cargo metadata --locked --format-version 1 >/tmp/metadata.json \
+    && php docker/licenses.php /tmp/metadata.json ocean-analyzer ocean-cli ocean-runtime
+RUN phpunit
+# The benchmark harness's parsers, against recorded wrk output and cgroup
+# trees (bench/fixtures).
+RUN bash bench/test-lib.sh

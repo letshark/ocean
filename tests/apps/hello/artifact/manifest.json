@@ -1,0 +1,33 @@
+{
+  "build": "f9da6eb3da8da90f",
+  "format": 1,
+  "ocean": "0.1.0",
+  "routes": [
+    {
+      "action": "Ocean\\TestApps\\Hello\\Hello",
+      "method": "GET",
+      "path": "/hello"
+    },
+    {
+      "action": "Ocean\\TestApps\\Hello\\Orders\\PlaceOrder\\PlaceOrderAction",
+      "method": "POST",
+      "path": "/orders"
+    },
+    {
+      "action": "Ocean\\TestApps\\Hello\\Orders\\ShowOrder\\ShowOrderAction",
+      "method": "GET",
+      "path": "/orders/{id:int}"
+    },
+    {
+      "action": "Ocean\\TestApps\\Hello\\Orders\\ShowOrder\\ShowOrderAction",
+      "method": "GET",
+      "path": "/o/{id:int}"
+    },
+    {
+      "action": "Ocean\\TestApps\\Hello\\Tags\\ShowTagPage",
+      "method": "GET",
+      "path": "/tags/{tag}/{page:int}"
+    }
+  ],
+  "worker": "worker.php"
+}

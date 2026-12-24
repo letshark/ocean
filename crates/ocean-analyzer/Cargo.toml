@@ -1,0 +1,46 @@
+[package]
+name = "ocean-analyzer"
+description = "Ocean static analysis: the Mago adapter and Ocean's rules"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Mago (ADR-0008), pinned exactly: Ocean depends on its library API, which
+# changes between minor releases. All its crates are released together and
+# bumped together, only after the fixture corpus passes (tests/corpus.rs).
+# 1.59.0 is the last release before a PHP 8.5 regression (ADR-0008); 1.60
+# also needs Rust 1.100.
+[dependencies]
+mago-analyzer = "=1.59.0"
+# Types, spans and syntax for Ocean's rules, which are analyzer plugins.
+mago-codex = "=1.59.0"
+mago-database = "=1.59.0"
+mago-linter = "=1.59.0"
+mago-orchestrator = "=1.59.0"
+mago-php-version = "=1.59.0"
+mago-prelude = { version = "=1.59.0", features = ["serde"] }
+mago-reporting = "=1.59.0"
+mago-span = "=1.59.0"
+mago-syntax = "=1.59.0"
+# The lexer's input type, to find Mago's comment pragmas in comment tokens.
+mago-syntax-core = "=1.59.0"
+# Mago parallelizes with rayon; the analyzer runs it on a pool of its own,
+# sized with its stacks.
+rayon = "=1.12.0"
+
+[dev-dependencies]
+# Mago's own pragma reader, to hold the comment-pragma scan to it. Both are
+# already in the tree, under mago-analyzer and mago-linter.
+mago-allocator = "=1.59.0"
+mago-collector = "=1.59.0"
+
+[build-dependencies]
+# The prelude (PHP's own functions, classes and extensions) is built here,
+# once, and embedded, so a check only decodes it.
+mago-prelude = { version = "=1.59.0", features = ["build"] }
+
+[lints]
+workspace = true

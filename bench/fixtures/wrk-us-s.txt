@@ -1,0 +1,13 @@
+Running 30s test @ http://bench-server:8080/rust/hello
+  4 threads and 100 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency   420.10us  150.00us   2.10s    90.00%
+    Req/Sec    60.12k     2.00k   65.00k    75.00%
+  Latency Distribution
+     50%  380.50us
+     75%  450.00us
+     90%  600.00us
+     99%    1.50s
+  7200000 requests in 30.00s, 900.00MB read
+Requests/sec: 240000.00
+Transfer/sec:     30.00MB

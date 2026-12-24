@@ -1,0 +1,41 @@
+[package]
+name = "ocean-cli"
+description = "sea, the Ocean command-line tool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "sea"
+path = "src/main.rs"
+
+[dependencies]
+# The checks of `sea check` (ADR-0008).
+ocean-analyzer = { path = "../ocean-analyzer" }
+# The artifact `sea build` writes: its route table and manifest.
+ocean-artifact = { path = "../ocean-artifact" }
+# ocean.toml. Read into a table and checked key by key, so serde's derive
+# is not needed; serde itself is already in the tree.
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
+# The JSON report; already in the tree through the runtime and Mago.
+serde_json = "1"
+# The global allocator the `mago` CLI uses (ADR-0008).
+mimalloc = "0.1"
+# The build id (plan step 14); already in the tree through Mago.
+blake3 = "1.8"
+
+# `sea dev` (plan step 15), which runs the runtime and so needs Unix
+# (ADR-0017).
+[target.'cfg(unix)'.dependencies]
+# Watching the application's files; already in the tree through Mago's
+# database, with the same features.
+notify = "8.2"
+# The runtime as a child process, signals, timers and the build on a
+# blocking thread; already in the tree through the runtime.
+tokio = { version = "1", default-features = false, features = ["macros", "process", "rt", "signal", "sync", "time"] }
+
+[lints]
+workspace = true

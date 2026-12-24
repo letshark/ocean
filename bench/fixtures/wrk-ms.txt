@@ -1,0 +1,15 @@
+Running 30s test @ http://bench-server:8080/hello
+  4 threads and 100 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     1.21ms  512.33us  15.02ms   85.12%
+    Req/Sec    20.55k     1.23k   24.01k    70.33%
+  Latency Distribution
+     50%    1.12ms
+     75%    1.45ms
+     90%    1.89ms
+     99%    3.02ms
+  2454321 requests in 30.00s, 300.12MB read
+  Socket errors: connect 0, read 12, write 0, timeout 4
+  Non-2xx or 3xx responses: 3
+Requests/sec:  81810.70
+Transfer/sec:     10.00MB

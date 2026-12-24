@@ -1,0 +1,6 @@
+/target/
+/vendor/
+/composer.lock
+/.phpunit.cache/
+/phpunit.phar
+/bench-results/

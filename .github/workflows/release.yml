@@ -5,7 +5,9 @@
 # CI images job does, and pushes the checked images by digest. Then one
 # index per image is tagged: X.Y.Z, X.Y.Z-slim and X.Y.Z-build, never
 # moved, and X.Y, X.Y-slim and X.Y-build, moved to the highest patch.
-# Run by hand, it builds and checks but pushes nothing. docker/release.sh
+# Each of the three indexes gets a build provenance attestation, pushed to
+# the registry beside it. Run by hand, it builds and checks but pushes and
+# attests nothing. docker/release.sh
 # holds the steps.
 #
 # A release that failed midway is resumed with "Re-run failed jobs", which
@@ -111,14 +113,19 @@ jobs:
           overwrite: true
 
   publish:
-    name: Tag the images
+    name: Tag and attest the images
     needs: [verify, build]
     if: needs.verify.outputs.push == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # The attestations: an OIDC token for Sigstore's certificate, the
+    # attestations API, and the storage record of each image.
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     env:
       VERSION: ${{ needs.verify.outputs.version }}
       MOVING: ${{ needs.verify.outputs.moving }}
@@ -138,6 +145,28 @@ jobs:
         run: echo "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
       - name: Tag one index per image
         run: bash docker/release.sh publish "$VERSION" digests "$MOVING"
+      - name: Read the indexes' digests
+        id: indexes
+        run: bash docker/release.sh indexes "$VERSION" | tee -a "$GITHUB_OUTPUT"
+      # actions/attest v4.2.2, build provenance (no predicate given); by
+      # digest, so the attestation names exactly what the full tag names.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-name: ${{ env.OCEAN_IMAGE }}
+          subject-digest: ${{ steps.indexes.outputs.runtime }}
+          push-to-registry: true
+      # actions/attest v4.2.2
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-name: ${{ env.OCEAN_IMAGE }}
+          subject-digest: ${{ steps.indexes.outputs.slim }}
+          push-to-registry: true
+      # actions/attest v4.2.2
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-name: ${{ env.OCEAN_IMAGE }}
+          subject-digest: ${{ steps.indexes.outputs.build }}
+          push-to-registry: true
 
   smoke:
     name: Pull and run (${{ matrix.arch }})

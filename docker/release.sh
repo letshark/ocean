@@ -8,6 +8,7 @@
 #   bash docker/release.sh build VERSION            builds ocean:runtime, :slim, :build
 #   bash docker/release.sh push VERSION DIR         pushes them by digest, into DIR
 #   bash docker/release.sh publish VERSION DIR [MOVING]   tags DIR's digests
+#   bash docker/release.sh indexes VERSION          the full tags' digests
 #   bash docker/release.sh smoke VERSION            pulls the full tags and runs them
 #
 # - verify: with TAG (`v0.1.1`), the tag must be `v` and the workspace
@@ -39,6 +40,9 @@
 #   failed midway can run again. The images are not built reproducibly:
 #   a fresh builder, as on a new runner, pushes other digests, so only
 #   "Re-run failed jobs", which keeps those already pushed, can resume.
+# - indexes: prints `runtime=sha256:...`, `slim=...` and `build=...`,
+#   the digests of the indexes the full tags name, for the workflow's
+#   attestations ($GITHUB_OUTPUT).
 # - smoke: pulls the three full tags and checks the versions the binaries
 #   and the labels give.
 #
@@ -53,7 +57,7 @@ builder=${OCEAN_BUILDER:-ocean-release}
 # moby/buildkit v0.35.2, by the digest of its multi-architecture index.
 buildkit=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 variants=(runtime slim build)
-usage="usage: bash docker/release.sh verify [TAG] | moves VERSION | build VERSION | push VERSION DIR | publish VERSION DIR [MOVING] | smoke VERSION"
+usage="usage: bash docker/release.sh verify [TAG] | moves VERSION | build VERSION | push VERSION DIR | publish VERSION DIR [MOVING] | indexes VERSION | smoke VERSION"
 
 die() { echo "release: $*" >&2; exit 1; }
 cd "$(dirname "$0")/.."
@@ -119,8 +123,9 @@ build() {
 # The JSON of `docker buildx imagetools inspect REF --format TEMPLATE`,
 # read by the Python expression EXPR on `j`.
 inspect() {
-    docker buildx imagetools inspect --builder "$builder" "$1" --format "$2" \
-        | python3 -c "import json, sys; j = json.load(sys.stdin); print($3)"
+    local out
+    out=$(docker buildx imagetools inspect --builder "$builder" "$1" --format "$2" 2>&1) || die "$1: $out"
+    python3 -c "import json, sys; j = json.loads(sys.argv[1]); print($3)" "$out"
 }
 
 push() {
@@ -191,6 +196,18 @@ publish() {
     done
 }
 
+indexes() {
+    local version=$1 variant ref digest
+    use_builder
+    for variant in "${variants[@]}"; do
+        ref="$image:$version$(suffix "$variant")"
+        # An assignment, so that a failed inspect stops the script.
+        digest=$(inspect "$ref" '{{json .Manifest}}' 'j["digest"]')
+        [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || die "$ref: no digest"
+        echo "$variant=$digest"
+    done
+}
+
 smoke() {
     local version=$1 variant ref arch label
     arch=$(docker version -f '{{.Server.Arch}}')
@@ -218,6 +235,7 @@ case ${1:-} in
     build) [ $# -eq 2 ] || die "$usage"; build "$2" ;;
     push) [ $# -eq 3 ] || die "$usage"; push "$2" "$3" ;;
     publish) [ $# -eq 3 ] || [ $# -eq 4 ] || die "$usage"; publish "$2" "$3" "${4:-}" ;;
+    indexes) [ $# -eq 2 ] || die "$usage"; indexes "$2" ;;
     smoke) [ $# -eq 2 ] || die "$usage"; smoke "$2" ;;
     *) die "$usage" ;;
 esac

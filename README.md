@@ -396,6 +396,12 @@ The script exits 0 when every check passes and 1 when one fails.
 Every base image is pinned by digest, and no stage names an
 architecture: amd64 and arm64 each build natively from the same file.
 
+The three images carry the OCI labels `org.opencontainers.image.source`
+(this repository), `version`, `revision` and `licenses` (MIT). Version
+and revision come from the build arguments `VERSION` and `REVISION`,
+which releases set and a local build leaves empty. An application's
+image inherits the labels until its own `LABEL`s replace them.
+
 ### Developing in the build image
 
 `build` runs `sea dev` on an application mounted from the host, without

@@ -42,7 +42,18 @@
 # index; no stage names an architecture, so amd64 and arm64 each build
 # natively from this file (ADR-0016). Bump a digest in its own commit; the
 # build and docker/check-image.sh are the check.
+#
+# The three images carry the OCI labels: `source`, which links the GHCR
+# package to the repository, `version`, `revision` and `licenses`. The
+# release workflow passes the version (0.1.1, without the tag's v) and
+# the commit; a local build leaves both empty:
+#
+#   docker build ... --build-arg VERSION=0.1.1 --build-arg REVISION="$(git rev-parse HEAD)" .
+#
+# An application's image inherits them; its own LABELs replace them.
 
+ARG VERSION=""
+ARG REVISION=""
 ARG PHP_IMAGE=php:8.5.12-cli-trixie@sha256:50956f094e90a716d43bea28087d447555ad80510e386ab8c9c10d8c70d781a9
 ARG RUST_IMAGE=rust:1.99.1-slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7
 ARG COMPOSER_IMAGE=composer:2.11.1@sha256:8de2184c6de224f4689e8f80ed5f5edaf0030b6b8b7839a22a2bcb6722ac87d0
@@ -133,6 +144,13 @@ ENV COMPOSER_ALLOW_SUPERUSER=1 \
     COMPOSER_HOME=/tmp/composer
 WORKDIR /app
 EXPOSE 8080
+# Last, so another version or revision rebuilds no layer.
+ARG VERSION
+ARG REVISION
+LABEL org.opencontainers.image.source="https://github.com/Letshark/ocean" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.licenses="MIT"
 
 # Debian slim and the same files: a shell and apt, for debugging in
 # place. The user and group 65532 are created as distroless has them.
@@ -156,6 +174,12 @@ HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
     CMD ["/usr/local/bin/ocean-runtime", "health"]
 ENTRYPOINT ["/usr/local/bin/ocean-runtime"]
 CMD ["--artifact=/app/build"]
+ARG VERSION
+ARG REVISION
+LABEL org.opencontainers.image.source="https://github.com/Letshark/ocean" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.licenses="MIT"
 
 # Distroless: the default target. Its CA certificates are its own.
 FROM distroless AS runtime
@@ -168,3 +192,9 @@ HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
     CMD ["/usr/local/bin/ocean-runtime", "health"]
 ENTRYPOINT ["/usr/local/bin/ocean-runtime"]
 CMD ["--artifact=/app/build"]
+ARG VERSION
+ARG REVISION
+LABEL org.opencontainers.image.source="https://github.com/Letshark/ocean" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.licenses="MIT"

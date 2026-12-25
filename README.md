@@ -309,8 +309,32 @@ serves HTTPS (`--tls-cert`) cannot be checked with it. A bad flag exits
 
 ## Production images
 
-`docker/production.Dockerfile` builds three images. Until releases
-publish them, build them from this repository:
+Each release publishes three images to `ghcr.io/letshark/ocean`, for
+amd64 and arm64. Pulling them needs no login.
+
+| Tag | Image | Moves |
+| --- | --- | --- |
+| `0.1.1` | `runtime` | Never |
+| `0.1.1-slim` | `slim` | Never |
+| `0.1.1-build` | `build` | Never |
+| `0.1`, `0.1-slim`, `0.1-build` | The same, at the newest `0.1.z` | To each patch release |
+
+There is no `latest`. Build and run an application on the full version's
+tags (`0.1.1`), the same version as the `letshark/ocean` in its
+`composer.lock`: `sea build` refuses another version, and the runtime
+refuses an artifact built by another one. The moving tags are for trying
+Ocean out. A full version's tag is never pushed twice, so pinning one by
+digest as well only guards against the registry.
+
+Every published index carries a build provenance attestation from the
+release workflow. To check that an image was built from this repository:
+
+```sh
+gh attestation verify oci://ghcr.io/letshark/ocean:0.1.1 --repo Letshark/ocean
+```
+
+`docker/production.Dockerfile` builds the same three images from a
+checkout:
 
 ```sh
 docker build -f docker/production.Dockerfile --target runtime -t ocean:runtime .
@@ -335,13 +359,13 @@ An application is built on `build` and copied onto `runtime` (or
 `slim`), into `/app`:
 
 ```dockerfile
-FROM ocean:build AS build
+FROM ghcr.io/letshark/ocean:0.1.1-build AS build
 COPY composer.json composer.lock ./
 RUN composer install --no-dev --classmap-authoritative --no-interaction
 COPY src ./src
 RUN composer dump-autoload --no-dev --classmap-authoritative && sea build
 
-FROM ocean:runtime
+FROM ghcr.io/letshark/ocean:0.1.1
 COPY --from=build /app/vendor /app/vendor
 COPY --from=build /app/src /app/src
 COPY --from=build /app/build /app/build
@@ -409,9 +433,9 @@ Rust or PHP installed there. Run it as your own user, so what Composer
 and `sea` write stays yours:
 
 ```sh
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/app" ocean:build composer install
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/app" ghcr.io/letshark/ocean:0.1.1-build composer install
 docker run --rm -it --user "$(id -u):$(id -g)" -v "$PWD:/app" -p 8080:8080 \
-  ocean:build sea dev -- --listen=0.0.0.0:8080
+  ghcr.io/letshark/ocean:0.1.1-build sea dev -- --listen=0.0.0.0:8080
 ```
 
 The runtime must listen on `0.0.0.0` to be reached through the
@@ -503,6 +527,13 @@ and arm64 runners.
 One branch per major version, as in Laravel, and releases are tagged
 `vX.Y.Z` on it. Pre-1.0 releases (`0.y.z`) are tagged on `0.x`, the
 default branch until 1.0.0. `1.x` is cut from `0.x` for 1.0.0.
+
+A release tag runs `.github/workflows/release.yml`. It builds the images
+natively on both architectures, checks them as CI does, pushes the
+checked images, tags them and attests them; `docker/release.sh` holds
+its steps. The tag must match the version in `Cargo.toml` and have a
+section in `CHANGELOG.md`. Run by hand, the workflow builds and checks
+without publishing.
 
 ## License
 

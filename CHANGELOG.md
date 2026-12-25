@@ -4,6 +4,41 @@ Every release of Ocean, newest first. Versions follow
 [Semantic Versioning](https://semver.org/): until 1.0.0, any release may
 change what an earlier one did.
 
+## [0.1.1] - 2026-12-25
+
+The first public release: the repository, the Composer package
+`letshark/ocean` on Packagist and the images on GHCR. The runtime and
+the PHP framework are as in 0.1.0.
+
+### `sea`
+
+- `sea build` refuses to build when the `letshark/ocean` that Composer
+  installed is not exactly `sea`'s own version, and names both versions
+  and how to fix it (exit 2, nothing written). The runtime already
+  refuses an artifact built by another version; this stops the mismatch
+  at build time. `sea dev` runs the same check on every build.
+
+### Docker images
+
+- Published to `ghcr.io/letshark/ocean`, for amd64 and arm64, with no
+  login needed:
+  - `0.1.1`, `0.1.1-slim` and `0.1.1-build`, which never move;
+  - `0.1`, `0.1-slim` and `0.1-build`, which move to each patch release.
+
+  There is no `latest`.
+- Each published index carries a build provenance attestation, checked
+  with `gh attestation verify oci://ghcr.io/letshark/ocean:0.1.1 --repo
+  Letshark/ocean`.
+- The images carry the OCI labels `source`, `version`, `revision` and
+  `licenses`.
+- `.github/workflows/release.yml` publishes them from a release tag,
+  after the same checks as CI.
+
+### Project
+
+- `SECURITY.md`: which versions get security fixes, and how to report a
+  vulnerability privately.
+
 ## [0.1.0] - 2026-12-24
 
 The runtime foundation: a Rust runtime serving PHP workers, attribute
@@ -91,4 +126,5 @@ application. No database layer, async drivers for PHP or views yet.
 - On Windows, `sea` and the PHP package run natively. The runtime and
   `sea dev` run under WSL 2 or Docker.
 
+[0.1.1]: https://github.com/Letshark/ocean/releases/tag/v0.1.1
 [0.1.0]: https://github.com/Letshark/ocean/releases/tag/v0.1.0

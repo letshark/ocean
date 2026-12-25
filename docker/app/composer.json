@@ -14,7 +14,7 @@
             "options": {
                 "symlink": false,
                 "versions": {
-                    "letshark/ocean": "0.1.0"
+                    "letshark/ocean": "0.1.1"
                 }
             }
         },

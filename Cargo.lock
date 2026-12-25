@@ -1434,7 +1434,7 @@ dependencies = [
 
 [[package]]
 name = "ocean-analyzer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mago-allocator",
  "mago-analyzer",
@@ -1454,14 +1454,14 @@ dependencies = [
 
 [[package]]
 name = "ocean-artifact"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "ocean-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "mimalloc",
@@ -1475,7 +1475,7 @@ dependencies = [
 
 [[package]]
 name = "ocean-runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "http-body-util",

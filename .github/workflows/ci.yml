@@ -1,4 +1,4 @@
-# Runs on pull requests to a version branch (1.x, 2.x, ...; ADR-0013).
+# Runs on pull requests to a version branch (0.x, 1.x, ...; ADR-0013).
 # Each step is verified on a cloud host before it is committed; this
 # workflow is the gate before a merge, on the three platforms (ADR-0017).
 name: CI

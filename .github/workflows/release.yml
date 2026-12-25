@@ -31,6 +31,13 @@ concurrency:
 env:
   OCEAN_IMAGE: ghcr.io/letshark/ocean
 
+# `shell: bash` runs each step with pipefail. Left unset, GitHub runs
+# `bash -e`, and a command that fails before a pipe (`release.sh indexes
+# | tee`) passes the step.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   verify:
     name: Verify the version

@@ -11,6 +11,10 @@
 //! (`--out`). `--include` paths, and `vendor`, only provide declarations,
 //! as for `sea check`.
 //!
+//! Before gate 1, the `letshark/ocean` Composer installed must be exactly
+//! `sea`'s version ([`super::version`]); another version cannot run the
+//! build.
+//!
 //! Gate 1, in order; whatever stops it writes nothing:
 //! 1. `src` is checked as `sea check` checks it, with the same levels
 //!    (`--profile`): what is reported is printed, and an error stops it.
@@ -41,8 +45,9 @@
 //! never (but by a hash collision).
 //!
 //! Exit code: 0 when built, 1 when gate 1 stops the build, 2 when it
-//! cannot run (arguments, `ocean.toml`, a missing path or autoloader, the
-//! file system, the analysis itself).
+//! cannot run (arguments, `ocean.toml`, a missing path or autoloader,
+//! another version of `letshark/ocean`, the file system, the analysis
+//! itself).
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -52,7 +57,7 @@ use ocean_analyzer::model::Class;
 use ocean_analyzer::{Analyzer, Diagnostic, Label, Severity, Tool};
 use ocean_artifact::{MANIFEST_FILE, Manifest};
 
-use super::{Options as Compile, Output, Problem, compile, is_size_report};
+use super::{Options as Compile, Output, Problem, compile, is_size_report, version};
 use crate::check::{self, Failure};
 use crate::report::{self, Format, Reported};
 
@@ -145,7 +150,8 @@ pub enum Built {
 /// # Errors
 ///
 /// [`Failure`] when the build cannot run: arguments, `ocean.toml`, a
-/// missing path or autoloader, the file system, the analysis.
+/// missing path or autoloader, another version of `letshark/ocean`, the
+/// file system, the analysis.
 pub fn run(options: &Options, root: &Path) -> Result<Built, Failure> {
     let levels = check::levels(root, options.profile.as_deref())?;
     let root = resolve(root, ".")?;
@@ -155,6 +161,9 @@ pub fn run(options: &Options, root: &Path) -> Result<Built, Failure> {
             "no Composer autoloader at {AUTOLOAD}: run composer install"
         )));
     }
+    // Before anything is written: a letshark/ocean of another version
+    // would build an artifact the runtime refuses.
+    version::check(&root)?;
     let out = output(&root, &options.out)?;
     let worker_autoload = relative(&out, &autoload).ok_or_else(|| {
         Failure(format!(

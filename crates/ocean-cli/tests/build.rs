@@ -543,3 +543,88 @@ fn the_layout_and_the_arguments_are_checked() {
     assert_eq!(entries(&root), ["src", "vendor"]);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Composer's `installed.json` listing `letshark/ocean` at `version`.
+fn installed(version: &str) -> String {
+    format!(
+        "{{\"packages\": [{{\"name\": \"psr/log\", \"version\": \"3.0.0\"}}, \
+         {{\"name\": \"letshark/ocean\", \"version\": \"{version}\"}}], \
+         \"dev\": true, \"dev-package-names\": []}}"
+    )
+}
+
+#[test]
+fn only_sea_s_own_version_of_letshark_ocean_builds() {
+    let own = env!("CARGO_PKG_VERSION");
+    let manifest = "{\"format\": 1, \"ocean\": \"0.0.1\", \"build\": \"old\"}";
+    let root = application(
+        "version",
+        &[
+            ("src/Hello.php", &action("Hello", "/hello")),
+            ("build/manifest.json", manifest),
+            ("build/Container.php", "old container"),
+        ],
+    );
+    let list = root.join("vendor/composer/installed.json");
+    std::fs::create_dir_all(list.parent().expect("a parent")).expect("a directory");
+    let refused = |text: &str| {
+        std::fs::write(&list, text).expect("a file");
+        let result = sea(&root, &[]);
+        // Nothing written, nothing locked, the old artifact as it was.
+        assert_eq!(entries(&root), ["build", "src", "vendor"]);
+        assert_eq!(
+            entries(&root.join("build")),
+            ["Container.php", "manifest.json"]
+        );
+        assert_eq!(read(&root.join("build/manifest.json")), manifest);
+        result
+    };
+
+    let fix = format!(
+        "they must be the same version. Install letshark/ocean {own} \
+         (composer update letshark/ocean:{own})"
+    );
+    for (version, also) in [
+        (
+            "v0.0.9",
+            ", or build with sea 0.0.9 (in Docker, OCEAN_VERSION=0.0.9)",
+        ),
+        (
+            "99.0.0",
+            ", or build with sea 99.0.0 (in Docker, OCEAN_VERSION=99.0.0)",
+        ),
+        ("0.x-dev", ""),
+    ] {
+        let (code, out, err) = refused(&installed(version));
+        assert_eq!(
+            (code, out.as_str(), err),
+            (
+                Some(2),
+                "",
+                format!(
+                    "sea build: letshark/ocean {version} is installed \
+                     (vendor/composer/installed.json), and this is sea {own}: {fix}{also}\n"
+                )
+            ),
+            "{version}"
+        );
+    }
+    let (code, _, err) = refused("{\"packages\": ");
+    assert_eq!(code, Some(2));
+    assert!(
+        err.starts_with("sea build: vendor/composer/installed.json cannot be read: "),
+        "{err}"
+    );
+
+    // The same version, as a path repository or a Git tag installs it.
+    for version in [own.to_owned(), format!("v{own}")] {
+        std::fs::write(&list, installed(&version)).expect("a file");
+        let (code, out, err) = sea(&root, &[]);
+        assert_eq!((code, err.as_str()), (Some(0), ""), "{version}: {out}");
+    }
+    // Not installed through Composer: nothing to check.
+    std::fs::write(&list, "{\"packages\": []}").expect("a file");
+    let (code, out, _) = sea(&root, &[]);
+    assert_eq!(code, Some(0), "{out}");
+    let _ = std::fs::remove_dir_all(&root);
+}

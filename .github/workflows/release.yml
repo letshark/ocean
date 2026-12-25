@@ -1,0 +1,205 @@
+# Publishes the production images to GHCR on a release tag (ADR-0018).
+#
+# A tag vX.Y.Z on a version branch builds ocean:runtime, ocean:slim and
+# ocean:build natively on amd64 and arm64 (ADR-0016), checks them as the
+# CI images job does, and pushes the checked images by digest. Then one
+# index per image is tagged: X.Y.Z, X.Y.Z-slim and X.Y.Z-build, never
+# moved, and X.Y, X.Y-slim and X.Y-build, moved to the highest patch.
+# Each of the three indexes gets a build provenance attestation, pushed to
+# the registry beside it. Run by hand, it builds and checks but pushes and
+# attests nothing. docker/release.sh
+# holds the steps.
+#
+# A release that failed midway is resumed with "Re-run failed jobs", which
+# keeps the digests already pushed: a build on a new runner pushes other
+# digests, which the full tags refuse.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One release at a time, never cancelled midway.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  OCEAN_IMAGE: ghcr.io/letshark/ocean
+
+# `shell: bash` runs each step with pipefail. Left unset, GitHub runs
+# `bash -e`, and a command that fails before a pipe (`release.sh indexes
+# | tee`) passes the step.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    name: Verify the version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      moving: ${{ steps.version.outputs.moving }}
+      push: ${{ steps.version.outputs.push }}
+    steps:
+      # actions/checkout v7.0.1; the whole history, for the branches and tags.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - name: Read and check the version
+        id: version
+        env:
+          # By hand, the tag is not looked at.
+          TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+          PUSH: ${{ github.event_name == 'push' }}
+        run: |
+          version=$(bash docker/release.sh verify "$TAG")
+          moving=$(bash docker/release.sh moves "$version")
+          echo "version $version, moving tag '${moving}', push $PUSH"
+          {
+            echo "version=$version"
+            echo "moving=$moving"
+            echo "push=$PUSH"
+          } >>"$GITHUB_OUTPUT"
+
+  build:
+    name: Images (${{ matrix.arch }})
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Build ocean:runtime, ocean:slim and ocean:build
+        run: bash docker/release.sh build "$VERSION"
+      - name: Build the check application on both
+        run: |
+          docker build -f docker/app.Dockerfile -t ocean-app .
+          docker build -f docker/app.Dockerfile --build-arg OCEAN_RUNTIME=ocean:slim -t ocean-app:slim .
+      - name: Check distroless
+        run: bash docker/check-image.sh ocean-app
+      - name: Check slim
+        run: bash docker/check-image.sh ocean-app:slim --variant=slim
+      - name: Check sea dev in the build image
+        run: bash docker/check-dev.sh
+      - name: Log in to GHCR
+        if: needs.verify.outputs.push == 'true'
+        env:
+          ACTOR: ${{ github.actor }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+      - name: Push the checked images by digest
+        if: needs.verify.outputs.push == 'true'
+        run: bash docker/release.sh push "$VERSION" digests
+      # actions/upload-artifact v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: needs.verify.outputs.push == 'true'
+        with:
+          name: digests-${{ matrix.arch }}
+          path: digests/
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    name: Tag and attest the images
+    needs: [verify, build]
+    if: needs.verify.outputs.push == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # The attestations: an OIDC token for Sigstore's certificate, the
+    # attestations API, and the storage record of each image.
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      MOVING: ${{ needs.verify.outputs.moving }}
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      # actions/download-artifact v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: digests-*
+          path: digests
+          merge-multiple: true
+      - name: Log in to GHCR
+        env:
+          ACTOR: ${{ github.actor }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+      - name: Tag one index per image
+        run: bash docker/release.sh publish "$VERSION" digests "$MOVING"
+      - name: Read the indexes' digests
+        id: indexes
+        run: bash docker/release.sh indexes "$VERSION" | tee -a "$GITHUB_OUTPUT"
+      # actions/attest v4.2.2, build provenance (no predicate given); by
+      # digest, so the attestation names exactly what the full tag names.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-name: ${{ env.OCEAN_IMAGE }}
+          subject-digest: ${{ steps.indexes.outputs.runtime }}
+          push-to-registry: true
+      # actions/attest v4.2.2
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-name: ${{ env.OCEAN_IMAGE }}
+          subject-digest: ${{ steps.indexes.outputs.slim }}
+          push-to-registry: true
+      # actions/attest v4.2.2
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-name: ${{ env.OCEAN_IMAGE }}
+          subject-digest: ${{ steps.indexes.outputs.build }}
+          push-to-registry: true
+
+  smoke:
+    name: Pull and run (${{ matrix.arch }})
+    needs: [verify, publish]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Log in to GHCR
+        env:
+          ACTOR: ${{ github.actor }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+      - name: Pull the full tags and run them
+        run: bash docker/release.sh smoke "$VERSION"

@@ -483,8 +483,9 @@ and arm64 runners.
 
 ## Branches
 
-One branch per major version (`1.x`, ...), as in Laravel. Releases are
-tagged `vX.Y.Z` on it; pre-1.0 releases are tagged on `1.x`.
+One branch per major version, as in Laravel, and releases are tagged
+`vX.Y.Z` on it. Pre-1.0 releases (`0.y.z`) are tagged on `0.x`, the
+default branch until 1.0.0. `1.x` is cut from `0.x` for 1.0.0.
 
 ## License
 

@@ -174,6 +174,17 @@ The layout is a convention, with no setting for it: the classes in
 `build/` (or `--out`). `vendor/` and `--include` paths are read for
 declarations only, as for `sea check`.
 
+The `letshark/ocean` that Composer installed must be exactly `sea`'s
+version. The runtime runs only an artifact built by its own version, and
+the artifact is generated against the PHP classes in `vendor/`.
+`sea build` reads `vendor/composer/installed.json` first and refuses
+another release or a branch (exit 2, nothing written), naming both
+versions. Upgrading Ocean therefore changes `composer.lock` and `sea`
+together: in Docker, the images' tag. `composer update
+letshark/ocean:X.Y.Z` installs one version without changing
+`composer.json`. With no `installed.json`, or no `letshark/ocean` in it,
+there is nothing to check.
+
 Nothing is written unless all of these pass:
 
 1. `src/` is checked as `sea check` checks it, with the same levels

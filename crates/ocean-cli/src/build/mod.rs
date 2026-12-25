@@ -18,6 +18,7 @@ mod php;
 mod routes;
 #[cfg(test)]
 mod tests;
+mod version;
 
 use ocean_analyzer::model::{Class, Place};
 use ocean_analyzer::{Diagnostic, Tool};

@@ -147,7 +147,7 @@ EXPOSE 8080
 # Last, so another version or revision rebuilds no layer.
 ARG VERSION
 ARG REVISION
-LABEL org.opencontainers.image.source="https://github.com/Letshark/ocean" \
+LABEL org.opencontainers.image.source="https://github.com/letshark/ocean" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.licenses="MIT"
@@ -176,7 +176,7 @@ ENTRYPOINT ["/usr/local/bin/ocean-runtime"]
 CMD ["--artifact=/app/build"]
 ARG VERSION
 ARG REVISION
-LABEL org.opencontainers.image.source="https://github.com/Letshark/ocean" \
+LABEL org.opencontainers.image.source="https://github.com/letshark/ocean" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.licenses="MIT"
@@ -194,7 +194,7 @@ ENTRYPOINT ["/usr/local/bin/ocean-runtime"]
 CMD ["--artifact=/app/build"]
 ARG VERSION
 ARG REVISION
-LABEL org.opencontainers.image.source="https://github.com/Letshark/ocean" \
+LABEL org.opencontainers.image.source="https://github.com/letshark/ocean" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.licenses="MIT"

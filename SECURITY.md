@@ -33,5 +33,5 @@ Every published image carries a build provenance attestation from the
 release workflow. To check that an image was built by this repository:
 
 ```sh
-gh attestation verify oci://ghcr.io/letshark/ocean:0.1.1 --repo Letshark/ocean
+gh attestation verify oci://ghcr.io/letshark/ocean:0.1.1 --repo letshark/ocean
 ```

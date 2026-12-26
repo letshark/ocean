@@ -7,7 +7,7 @@ version = "0.1.1"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
-repository = "https://github.com/Letshark/ocean"
+repository = "https://github.com/letshark/ocean"
 publish = false
 
 # Released binaries (ADR-0008): fat LTO and one codegen unit, as the

@@ -28,7 +28,7 @@ the PHP framework are as in 0.1.0.
   There is no `latest`.
 - Each published index carries a build provenance attestation, checked
   with `gh attestation verify oci://ghcr.io/letshark/ocean:0.1.1 --repo
-  Letshark/ocean`.
+  letshark/ocean`.
 - The images carry the OCI labels `source`, `version`, `revision` and
   `licenses`.
 - `.github/workflows/release.yml` publishes them from a release tag,
@@ -126,5 +126,5 @@ application. No database layer, async drivers for PHP or views yet.
 - On Windows, `sea` and the PHP package run natively. The runtime and
   `sea dev` run under WSL 2 or Docker.
 
-[0.1.1]: https://github.com/Letshark/ocean/releases/tag/v0.1.1
-[0.1.0]: https://github.com/Letshark/ocean/releases/tag/v0.1.0
+[0.1.1]: https://github.com/letshark/ocean/releases/tag/v0.1.1
+[0.1.0]: https://github.com/letshark/ocean/releases/tag/v0.1.0

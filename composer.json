@@ -3,7 +3,7 @@
     "description": "PHP framework driven by a Rust runtime, with strict build-time checks.",
     "type": "library",
     "license": "MIT",
-    "homepage": "https://github.com/Letshark/ocean",
+    "homepage": "https://github.com/letshark/ocean",
     "require": {
         "php": "^8.5.12"
     },

@@ -17,6 +17,7 @@ drivers or views yet, so it is not ready for applications in production.
 | `crates/ocean-cli/` | `sea`, the command-line tool |
 | `crates/ocean-analyzer/` | Static analysis used by `sea check` and `sea build` |
 | `crates/ocean-artifact/` | The build artifact shared by `sea` and the runtime |
+| `crates/ocean-ext/` | The `ocean` PHP extension, Rust inside each worker (in progress for v0.2) |
 | `docker/` | The CI image, and the production images and their checks |
 | `bench/` | The benchmark harness |
 
@@ -39,10 +40,25 @@ docker build -f docker/ci.Dockerfile .
 ```
 
 The build runs `cargo fmt --check`, `cargo clippy` (every warning is an
-error), the Rust tests, `composer validate --strict`, `php -l` on the PHP
+error), the Rust tests, the `ocean` extension's `.phpt` tests (with PHP's
+`run-tests.php`), `composer validate --strict`, `php -l` on the PHP
 sources, PHPUnit (warnings, notices, deprecations and risky tests
 fail) and the benchmark harness's own tests. Any failure fails the
 build.
+
+The extension's tests also run under valgrind, which reports leaks and
+invalid memory access at the boundary between Rust and PHP. That is slow,
+so it is a separate target:
+
+```sh
+docker build -f docker/ci.Dockerfile --target memcheck .
+```
+
+The extension is built against PHP's headers, with clang for its
+bindings. Its tests include probes that pin how ext-php-rs, pinned to
+an exact version, converts values, objects, errors and panics
+(`crates/ocean-ext/phpt/probe`); an upgrade of ext-php-rs passes them
+first.
 
 PHPUnit runs as the official PHAR, pinned by checksum in
 `docker/ci.Dockerfile`. It is not a Composer dependency, and workers never
@@ -511,6 +527,7 @@ passes and 1 when it fails. The verdict holds for the host it ran on.
 | Component | Linux | macOS | Windows |
 | --- | --- | --- | --- |
 | `ocean-runtime` | yes | yes | under WSL 2 or Docker |
+| `ocean` extension | yes | yes | no: only workers load it |
 | `sea` and the other crates | yes | yes | yes |
 | PHP package | yes | yes | yes |
 
@@ -519,8 +536,8 @@ natively on Windows.
 
 Pull requests to a version branch run `.github/workflows/ci.yml`: Linux
 through `docker/ci.Dockerfile`, macOS and Windows natively (Windows without
-`ocean-runtime`), and the production images with their checks on amd64
-and arm64 runners.
+`ocean-runtime` and the extension), and the production images with their
+checks on amd64 and arm64 runners.
 
 ## Branches
 

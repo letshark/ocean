@@ -1,0 +1,32 @@
+[package]
+name = "ocean-ext"
+description = "The ocean PHP extension: Rust inside each PHP worker (ADR-0021)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# PHP loads `ocean.so` (`libocean.so` from Cargo, renamed when installed).
+name = "ocean"
+crate-type = ["cdylib"]
+# A PHP extension resolves the engine's symbols only when PHP loads it, so
+# a Rust test binary of it cannot link. It is tested with .phpt files
+# (phpt/), run by PHP's run-tests.php in docker/ci.Dockerfile.
+test = false
+doctest = false
+
+[features]
+# The conformance probes of spike S1: functions and a class that pin how
+# ext-php-rs converts values, objects, errors and panics, the gate for an
+# ext-php-rs upgrade (ADR-0021 point 1). CI builds them for phpt/probe;
+# release builds leave them out.
+probes = []
+
+[dependencies]
+# Pinned exactly (ADR-0021): every upgrade passes phpt/probe first.
+ext-php-rs = "=0.17.4"
+
+[lints]
+workspace = true

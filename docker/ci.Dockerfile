@@ -5,6 +5,10 @@
 #
 #   docker build -f docker/ci.Dockerfile .
 #
+# The `ocean` extension's tests under valgrind (slow, opt-in):
+#
+#   docker build -f docker/ci.Dockerfile --target memcheck .
+#
 # On a host that cannot reach phar.phpunit.de, put phpunit-13.4.7.phar in
 # a directory and pass it as the `phpunit` stage; the checksum is still
 # verified:
@@ -49,6 +53,13 @@ ENV RUSTUP_HOME=/usr/local/rustup \
 # pipefail, so an error early in a pipe fails the step instead of being
 # hidden behind the last command's exit status.
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+# clang for bindgen, which generates the `ocean` extension's bindings from
+# this image's PHP headers (ADR-0021); run-tests.php for its .phpt tests,
+# from the PHP sources the image carries.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends clang libclang-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && docker-php-source extract
 COPY --from=rust /usr/local/rustup /usr/local/rustup
 COPY --from=rust /usr/local/cargo /usr/local/cargo
 COPY --from=composer /usr/bin/composer /usr/local/bin/composer
@@ -88,19 +99,51 @@ RUN composer dump-autoload --dev --optimize --strict-psr
 # every workspace source first makes the workspace crates always rebuild;
 # third-party crates stay cached, fingerprinted by their versions.
 #
-# Then the licences of every crate the shipped binaries (`sea` and the
-# runtime) and the analyzer they embed are built from: permissive only,
-# MPL-2.0 too for build-time crates (docker/licenses.php, ADR-0008).
+# The `ocean` extension is linted a second time with its conformance
+# probes, then built with them for its .phpt tests (crates/ocean-ext); the
+# build is copied out of the cache mount, which later steps cannot see.
+#
+# Then the licences of every crate the shipped binaries (`sea`, the
+# runtime and the extension) and the analyzer they embed are built from:
+# permissive only, a few more for build-time crates (docker/licenses.php,
+# ADR-0008).
 ARG PHP_IMAGE
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,id=ocean-ci-target-${PHP_IMAGE} \
     find crates Cargo.toml Cargo.lock -type f -exec touch {} + \
     && cargo fmt --all --check \
     && cargo clippy --locked --workspace --all-targets \
+    && cargo clippy --locked -p ocean-ext --all-targets --features probes \
     && cargo test --locked --workspace --no-fail-fast \
+    && cargo build --locked -p ocean-ext --features probes \
+    && install -D target/debug/libocean.so /opt/ocean-ext/ocean.so \
     && cargo metadata --locked --format-version 1 >/tmp/metadata.json \
-    && php docker/licenses.php /tmp/metadata.json ocean-analyzer ocean-cli ocean-runtime
+    && php docker/licenses.php /tmp/metadata.json ocean-analyzer ocean-cli ocean-runtime ocean-ext
+# The extension's .phpt tests, the extension loaded for them only: the
+# PHPUnit run and the runtime's test workers do not load it yet.
+RUN NO_INTERACTION=1 php /usr/src/php/run-tests.php -q --show-diff \
+        -d extension=/opt/ocean-ext/ocean.so crates/ocean-ext/phpt
 RUN phpunit
 # The benchmark harness's parsers, against recorded wrk output and cgroup
 # trees (bench/fixtures).
 RUN bash bench/test-lib.sh
+
+# Opt-in: the extension's .phpt tests under valgrind, for leaks and invalid
+# memory access at the Rust <-> Zend boundary (ADR-0021). Slow, so not the
+# default. run-tests.php starts `valgrind -q` without --leak-check=full,
+# which reports invalid access but no leaks; VALGRIND_OPTS adds leak
+# detection (spike S1, finding 14).
+#
+#   docker build -f docker/ci.Dockerfile --target memcheck .
+FROM ci AS memcheck
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends valgrind \
+    && rm -rf /var/lib/apt/lists/*
+RUN NO_INTERACTION=1 \
+    VALGRIND_OPTS="--leak-check=full --show-leak-kinds=definite --errors-for-leak-kinds=definite" \
+    php /usr/src/php/run-tests.php -q -m --show-diff \
+        -d extension=/opt/ocean-ext/ocean.so crates/ocean-ext/phpt
+
+# The default target, so it must stay the last stage: the CI build above,
+# without valgrind.
+FROM ci

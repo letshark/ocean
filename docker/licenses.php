@@ -17,7 +17,9 @@ declare(strict_types=1);
  * - build-time only: build dependencies and everything a proc-macro crate
  *   pulls in. They run on the build machine and are not in the binary, so
  *   MPL-2.0 (file-level copyleft, which binds only modified MPL files) is
- *   accepted there too.
+ *   accepted there too, and two permissive licences outside the shipped
+ *   list: CDLA-Permissive-2.0 (data, such as a CA list) and bzip2-1.0.6
+ *   (BSD-style), which ext-php-rs's Windows build pulls in (ADR-0008).
  * `OR` needs one allowed side, `AND` needs both, `WITH` takes an exception
  * on an allowed licence. Operators and licence identifiers are compared
  * without case, as SPDX does. A crate without an SPDX expression fails.
@@ -31,7 +33,7 @@ const ALLOWED = [
     '0BSD', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'BSL-1.0', 'CC0-1.0', 'ISC',
     'MIT', 'MIT-0', 'Unicode-3.0', 'Unicode-DFS-2016', 'Unlicense', 'Zlib',
 ];
-const ALLOWED_BUILD_TIME = [...ALLOWED, 'MPL-2.0'];
+const ALLOWED_BUILD_TIME = [...ALLOWED, 'MPL-2.0', 'CDLA-Permissive-2.0', 'bzip2-1.0.6'];
 
 /**
  * The operator `$token` is (AND, OR, WITH), whatever its case, or null.

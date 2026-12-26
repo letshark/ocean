@@ -79,9 +79,11 @@ jobs:
             cargo_scope: "--workspace"
           # The runtime needs Unix socket pairs, fork and signals
           # (ADR-0015); on Windows it runs under WSL or Docker (ADR-0017).
+          # The `ocean` extension is only loaded by workers, so it is not
+          # built for Windows either (ADR-0021).
           - name: Windows
             os: windows-2025
-            cargo_scope: "--workspace --exclude ocean-runtime"
+            cargo_scope: "--workspace --exclude ocean-runtime --exclude ocean-ext"
     defaults:
       run:
         shell: bash

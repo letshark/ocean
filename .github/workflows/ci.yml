@@ -31,7 +31,11 @@ jobs:
       # actions/checkout v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Build and test
-        run: docker build -f docker/ci.Dockerfile .
+        run: docker build -f docker/ci.Dockerfile -t ocean-ci .
+      # The tests that need PostgreSQL or Redis, which the build skips, on
+      # the image it made.
+      - name: Test against PostgreSQL and Redis
+        run: bash docker/test-services.sh ocean-ci
 
   # The production images, each architecture built natively on its own
   # runner (ADR-0016), and checked on an application built on them.

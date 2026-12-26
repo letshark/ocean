@@ -18,7 +18,7 @@ drivers or views yet, so it is not ready for applications in production.
 | `crates/ocean-analyzer/` | Static analysis used by `sea check` and `sea build` |
 | `crates/ocean-artifact/` | The build artifact shared by `sea` and the runtime |
 | `crates/ocean-ext/` | The `ocean` PHP extension, Rust inside each worker; every worker needs it at Ocean's version |
-| `docker/` | The CI image, and the production images and their checks |
+| `docker/` | The CI image, the test servers, and the production images and their checks |
 | `bench/` | The benchmark harness |
 
 ## Requirements
@@ -68,6 +68,19 @@ verified:
 
 ```sh
 docker build --build-context phpunit=DIR -f docker/ci.Dockerfile .
+```
+
+Tests that need PostgreSQL or Redis read the server's URL from
+`OCEAN_TEST_PG` or `OCEAN_TEST_REDIS`, and are skipped, with the reason,
+when it is unset, as in the build above. `docker/test-services.sh` starts
+both servers, pinned by digest and with their data in memory, on a
+network of their own with no route out. It runs the extension's `.phpt`
+tests and PHPUnit in the CI image against them (or the command given),
+then removes everything:
+
+```sh
+docker build -f docker/ci.Dockerfile -t ocean-ci .
+bash docker/test-services.sh ocean-ci
 ```
 
 ## Static analysis: `sea check`

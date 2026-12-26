@@ -15,13 +15,14 @@ ARG OCEAN_RUNTIME=ocean:runtime
 
 FROM ${OCEAN_BUILD} AS build
 # The package as Composer would download it (the repository's
-# export-ignore leaves composer.json and src/), at /ocean, the path
+# export-ignore leaves composer.json, src/ and stubs/), at /ocean, the path
 # repository docker/app/composer.json names. No package comes from
 # Packagist. Without a lock file, since this checkout changes with every
 # commit, `update` resolves what an application's `install` reads from
 # its lock.
 COPY composer.json /ocean/composer.json
 COPY src /ocean/src
+COPY stubs /ocean/stubs
 COPY docker/app/composer.json ./
 RUN composer update --no-dev --classmap-authoritative --no-interaction --no-progress
 COPY docker/app/src ./src

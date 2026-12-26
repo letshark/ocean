@@ -15,7 +15,7 @@ use std::sync::Arc;
 use mago_analyzer::code::IssueCode;
 use mago_analyzer::plugin::create_registry_with_plugins;
 use mago_database::DatabaseReader;
-use mago_database::file::FileType;
+use mago_database::file::{File, FileType};
 use mago_linter::rule::AnyRule;
 use mago_orchestrator::service::analysis::AnalysisService;
 use mago_orchestrator::service::lint::LintMode;
@@ -33,6 +33,12 @@ mod rules;
 
 /// The prelude `build.rs` built.
 static PRELUDE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/prelude.bin"));
+
+/// The `ocean` extension's declarations (ADR-0021), as this version of
+/// Ocean ships them in its package, and the name they go by in the
+/// analysis.
+static STUBS: &[u8] = include_bytes!("../../../../stubs/ocean.php");
+const STUBS_NAME: &str = "<sea>/stubs/ocean.php";
 
 /// Stack size of the analysis threads, the `mago` CLI's: the analysis
 /// recurses deeply.
@@ -121,6 +127,15 @@ fn check(workspace: &Path, project: &Project, tool: Tool) -> Result<Analysis, Ch
             let mut database = database.map_err(|error| CheckError::Load(error.to_string()))?;
             let pragmas = pragmas::neutralize(&mut database);
             database.merge_base(prelude);
+            // Read for declarations as vendor/ is, in every analysis: the
+            // framework calls the extension, with or without a vendor/,
+            // and sea's copy is the one its version runs with.
+            database.add(File::new(
+                Cow::Borrowed(STUBS_NAME.as_bytes()),
+                FileType::Vendored,
+                None,
+                Cow::Borrowed(STUBS),
+            ));
             let config = &orchestrator.config;
             // Mago's default plugins, as its orchestrator would create
             // them, and Ocean's rules, which report into `findings`.

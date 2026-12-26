@@ -77,7 +77,7 @@ RUN rustup set auto-self-update disable && rustup toolchain install
 COPY . .
 RUN composer validate --strict
 # Every PHP file under the directories that exist.
-RUN dirs=(); for d in src tests; do [[ -d $d ]] && dirs+=("$d"); done; \
+RUN dirs=(); for d in src stubs tests; do [[ -d $d ]] && dirs+=("$d"); done; \
     if (( ${#dirs[@]} )); then \
         find "${dirs[@]}" -name '*.php' -print0 \
         | xargs -0 -r -n 1 php -l -d display_errors=stderr >/dev/null; \
@@ -113,7 +113,7 @@ RUN composer dump-autoload --dev --optimize --strict-psr
 ARG PHP_IMAGE
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,id=ocean-ci-target-${PHP_IMAGE} \
-    find crates Cargo.toml Cargo.lock -type f -exec touch {} + \
+    find crates stubs Cargo.toml Cargo.lock -type f -exec touch {} + \
     && cargo fmt --all --check \
     && cargo clippy --locked --workspace --all-targets \
     && cargo clippy --locked -p ocean-ext --all-targets --features probes \

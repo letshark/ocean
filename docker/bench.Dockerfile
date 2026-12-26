@@ -48,7 +48,7 @@ RUN composer dump-autoload --no-dev --classmap-authoritative
 ARG PHP_IMAGE
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/srv/target,id=ocean-bench-target-${PHP_IMAGE} \
-    find crates Cargo.toml Cargo.lock -type f -exec touch {} + \
+    find crates stubs Cargo.toml Cargo.lock -type f -exec touch {} + \
     && cargo build --locked --release -p ocean-cli -p ocean-runtime -p ocean-ext \
     && cp target/release/sea target/release/ocean-runtime /usr/local/bin/ \
     && install -D -m 644 target/release/libocean.so "/ext$(php-config --extension-dir)/ocean.so" \

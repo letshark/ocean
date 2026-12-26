@@ -18,6 +18,7 @@ drivers or views yet, so it is not ready for applications in production.
 | `crates/ocean-analyzer/` | Static analysis used by `sea check` and `sea build` |
 | `crates/ocean-artifact/` | The build artifact shared by `sea` and the runtime |
 | `crates/ocean-ext/` | The `ocean` PHP extension, Rust inside each worker; every worker needs it at Ocean's version |
+| `stubs/ocean.php` | The extension's declarations, for the analyzer (shipped in the package, not autoloaded) |
 | `docker/` | The CI image, the test servers, and the production images and their checks |
 | `bench/` | The benchmark harness |
 
@@ -103,6 +104,13 @@ refused, compared as the paths are on disk (absolute, `..`, symlinks).
 A checked path that holds no PHP file, or a named file that is not
 `.php`, is refused too. Mago follows symlinks in a checked directory,
 so one that points into `vendor/` from `src/` is checked as `src/`.
+
+The `ocean` extension's declarations, `stubs/ocean.php`, are built into
+`sea` and read in every check and build, with or without `vendor/`, as
+PHP's own are. The package ships the same file for other tools;
+Composer does not autoload it. A `.phpt` test holds it equal to what the
+extension registers. Its functions and classes, in `Ocean\Ext\`, are
+internal: applications use the framework's classes, which call them.
 
 ```sh
 sea check [--format text|json|github] [--profile dev] [--threads N] [--include PATH]... [PATH]...

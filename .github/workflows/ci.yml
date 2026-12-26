@@ -113,7 +113,7 @@ jobs:
 
       - name: php -l
         run: |
-          find src tests -name '*.php' -print0 \
+          find src stubs tests -name '*.php' -print0 \
             | xargs -0 -r -n 1 php -l -d display_errors=stderr >/dev/null
 
       # Before the Rust tests, whose PHP workers load the framework through it.

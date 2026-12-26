@@ -68,7 +68,8 @@ FROM ${DISTROLESS_IMAGE} AS distroless
 FROM ${SLIM_IMAGE} AS debian-slim
 
 # The release binaries, as shipped (fat LTO), without their symbols. The
-# runtime needs no PHP to build; sea embeds the declarations of src/Lint.
+# runtime needs no PHP to build; sea embeds the declarations of src/Lint
+# and the extension's stubs (stubs/ocean.php).
 FROM ${RUST_IMAGE} AS binaries
 WORKDIR /src
 COPY rust-toolchain.toml ./
@@ -78,11 +79,12 @@ RUN rustup set auto-self-update disable && rustup toolchain install
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY src ./src
+COPY stubs ./stubs
 # Touching the sources first: see docker/ci.Dockerfile for why a shared
 # target cache needs it.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,id=ocean-production-target \
-    find crates Cargo.toml Cargo.lock -type f -exec touch {} + \
+    find crates stubs Cargo.toml Cargo.lock -type f -exec touch {} + \
     && CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --locked --release -p ocean-cli -p ocean-runtime \
     && mkdir /out \
     && cp target/release/sea target/release/ocean-runtime /out/

@@ -80,7 +80,8 @@ jobs:
           # The runtime needs Unix socket pairs, fork and signals
           # (ADR-0015); on Windows it runs under WSL or Docker (ADR-0017).
           # The `ocean` extension is only loaded by workers, so it is not
-          # built for Windows either (ADR-0021).
+          # built for Windows either (ADR-0021). No test there starts a
+          # worker.
           - name: Windows
             os: windows-2025
             cargo_scope: "--workspace --exclude ocean-runtime --exclude ocean-ext"
@@ -117,6 +118,21 @@ jobs:
 
       - name: Rust toolchain from rust-toolchain.toml
         run: rustup toolchain install && rustc --version
+
+      # Every worker needs the `ocean` extension at Ocean's version
+      # (ADR-0021), those the runtime's and sea dev's tests start too. Built
+      # against this PHP, copied out of target/ so the tests' own builds
+      # cannot replace it while it is loaded, and loaded through an .ini.
+      - name: The ocean extension, loaded by this PHP
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --locked -p ocean-ext
+          install -d "$RUNNER_TEMP/ocean-ext"
+          install -m 644 target/debug/libocean.dylib "$RUNNER_TEMP/ocean-ext/ocean.so"
+          scan=$(php -r 'echo PHP_CONFIG_FILE_SCAN_DIR;')
+          test -n "$scan" || { echo "this PHP reads no .ini directory" >&2; exit 1; }
+          echo "extension=$RUNNER_TEMP/ocean-ext/ocean.so" >"$scan/ocean.ini"
+          php -r 'echo phpversion("ocean"), "\n"; exit(phpversion("ocean") === false ? 1 : 0);'
 
       - name: cargo fmt, clippy, test
         run: |

@@ -17,7 +17,7 @@ drivers or views yet, so it is not ready for applications in production.
 | `crates/ocean-cli/` | `sea`, the command-line tool |
 | `crates/ocean-analyzer/` | Static analysis used by `sea check` and `sea build` |
 | `crates/ocean-artifact/` | The build artifact shared by `sea` and the runtime |
-| `crates/ocean-ext/` | The `ocean` PHP extension, Rust inside each worker (in progress for v0.2) |
+| `crates/ocean-ext/` | The `ocean` PHP extension, Rust inside each worker; every worker needs it at Ocean's version |
 | `docker/` | The CI image, and the production images and their checks |
 | `bench/` | The benchmark harness |
 
@@ -201,6 +201,15 @@ letshark/ocean:X.Y.Z` installs one version without changing
 `composer.json`. With no `installed.json`, or no `letshark/ocean` in it,
 there is nothing to check.
 
+The workers need the `ocean` extension at that version too. The
+generated `worker.php` checks `phpversion('ocean')` before anything else
+and, when the extension is missing or of another version, stops with
+one line naming both (`ocean-worker: cannot start: ...`), which the
+runtime logs as an error. The runtime then does not start serving.
+Ocean's images load the extension; elsewhere, such as on macOS outside
+Docker, it is built from `crates/ocean-ext` and loaded with
+`extension=` until v0.2 ships it prebuilt.
+
 Nothing is written unless all of these pass:
 
 1. `src/` is checked as `sea check` checks it, with the same levels
@@ -360,13 +369,15 @@ docker build -f docker/production.Dockerfile --target build -t ocean:build .
 
 | Image | Base | Holds |
 | --- | --- | --- |
-| `runtime` | distroless (`gcr.io/distroless/cc-debian13`) | The runtime, PHP 8.5.12 with its extensions and the libraries they need, opcache and the tracing JIT; no shell, no package manager |
+| `runtime` | distroless (`gcr.io/distroless/cc-debian13`) | The runtime, PHP 8.5.12 with its extensions, the `ocean` extension and the libraries they need, opcache and the tracing JIT; no shell, no package manager |
 | `slim` | `debian:trixie-slim` | The same files, with a shell and apt, where one is required in production |
-| `build` | `php:8.5.12-cli-trixie` | PHP, Composer, `sea` and the runtime, to build an application in and to develop one |
+| `build` | `php:8.5.12-cli-trixie` | PHP with the `ocean` extension, Composer, `sea` and the runtime, to build an application in and to develop one |
 
 PHP's binary, its extensions and the shared libraries they load are
 copied from the official PHP image, so the runtime images run exactly
-its PHP and load exactly its modules. `docker/production.ini` holds the
+its PHP and load exactly its modules. The `ocean` extension is built
+against that PHP's headers and loaded in all three images, at the
+images' version. `docker/production.ini` holds the
 PHP settings: opcache with the tracing JIT and without checking files
 for changes, errors to stderr and never into a response, and a 256 MB
 memory limit.

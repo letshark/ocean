@@ -9,10 +9,12 @@
 #
 # - runtime: distroless (glibc, CA certificates, tzdata; no shell, no
 #   package manager), with the runtime, PHP's binary, its extensions and
-#   their shared libraries, and docker/production.ini. No application.
+#   their shared libraries, the `ocean` extension every worker loads
+#   (ADR-0021), and docker/production.ini. No application.
 # - slim: Debian slim with the same files, and a shell and apt.
-# - build: the official PHP image with Composer, sea and the runtime, to
-#   build an application in and to run `sea dev` on one mounted (below).
+# - build: the official PHP image with Composer, sea, the runtime and the
+#   `ocean` extension, to build an application in and to run `sea dev` on
+#   one mounted (below).
 #   It runs nothing in production.
 #
 # Both runtime images run as uid and gid 65532, need no capability, and
@@ -60,6 +62,7 @@ ARG COMPOSER_IMAGE=composer:2.11.1@sha256:8de2184c6de224f4689e8f80ed5f5edaf0030b
 ARG DISTROLESS_IMAGE=gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 ARG SLIM_IMAGE=debian:trixie-slim@sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747
 
+FROM ${RUST_IMAGE} AS rust
 FROM ${COMPOSER_IMAGE} AS composer
 FROM ${DISTROLESS_IMAGE} AS distroless
 FROM ${SLIM_IMAGE} AS debian-slim
@@ -84,6 +87,39 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && mkdir /out \
     && cp target/release/sea target/release/ocean-runtime /out/
 
+# The `ocean` extension every worker loads (ADR-0021), built as shipped
+# against this PHP's headers, which ext-php-rs reads through `php` and
+# php-config, with clang for bindgen. A stage of its own: the Rust stage
+# has no PHP, and none of this stage reaches an image but /out, which
+# holds the extension in PHP's extension directory and the .ini that
+# loads it, laid out as the images have them. The target cache is keyed
+# by the PHP image, as in docker/ci.Dockerfile.
+FROM ${PHP_IMAGE} AS extension
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends clang libclang-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=rust /usr/local/rustup /usr/local/rustup
+COPY --from=rust /usr/local/cargo /usr/local/cargo
+WORKDIR /src
+COPY rust-toolchain.toml ./
+RUN rustup set auto-self-update disable && rustup toolchain install
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY src ./src
+ARG PHP_IMAGE
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target,id=ocean-production-extension-${PHP_IMAGE} \
+    find crates Cargo.toml Cargo.lock -type f -exec touch {} + \
+    && CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --locked --release -p ocean-ext \
+    && install -D -m 644 target/release/libocean.so "/out$(php-config --extension-dir)/ocean.so" \
+    && mkdir -p "/out$PHP_INI_DIR/conf.d" \
+    && echo 'extension=ocean' >"/out$PHP_INI_DIR/conf.d/docker-php-ext-ocean.ini"
+
 # Only what runs, gathered in /rootfs: the runtime, PHP's binary, its
 # extensions and configuration, and the shared libraries ldd finds for
 # them, but glibc's and libgcc's, which the bases bring. Not copied:
@@ -94,6 +130,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM ${PHP_IMAGE} AS files
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 COPY --from=binaries /out/ocean-runtime /usr/local/bin/ocean-runtime
+COPY --from=extension /out/ /
 COPY docker/production.ini /usr/local/etc/php/conf.d/zz-ocean.ini
 # The libraries copied were built against this image's glibc: a base's
 # must not be older. A digest bump that breaks this fails here.
@@ -140,6 +177,7 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|' /etc/apt/sources.li
     && rm -rf /var/lib/apt/lists/*
 COPY --from=composer /usr/bin/composer /usr/local/bin/composer
 COPY --from=binaries /out/sea /out/ocean-runtime /usr/local/bin/
+COPY --from=extension /out/ /
 ENV COMPOSER_ALLOW_SUPERUSER=1 \
     COMPOSER_HOME=/tmp/composer
 WORKDIR /app

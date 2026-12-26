@@ -7,7 +7,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
-use ocean_artifact::ParamKind;
+use ocean_artifact::{OCEAN_VERSION, ParamKind};
 
 use super::graph::{Graph, Need};
 use super::routes::{Entry, Invoke};
@@ -634,6 +634,7 @@ pub fn worker(graph: &Graph, autoload: &str) -> String {
     let mut out = header(
         "The worker script:\n// load the application, boot the container, then serve with the compiled\n// request handler, announcing its build.",
     );
+    out.push_str("// The ocean extension, missing or of another version than this build's,\n// stops the worker here with a line the runtime logs as an error, before\n// it reports ready.\n");
     if !graph.envs.is_empty() {
         out.push_str("// Missing or malformed variables stop the worker here, each with a line\n// the runtime logs as an error, before it reports ready.\n");
     }
@@ -647,7 +648,14 @@ pub fn worker(graph: &Graph, autoload: &str) -> String {
     }
     let _ = write!(
         out,
-        "use Ocean\\Worker\\Loop;\nuse Ocean\\Worker\\StrayOutput;\nuse {NAMESPACE}\\Container;\nuse {NAMESPACE}\\Routes;\n\nStrayOutput::toStderr();\n\n"
+        "use Ocean\\Worker\\Extension;\nuse Ocean\\Worker\\Loop;\nuse Ocean\\Worker\\StrayOutput;\nuse {NAMESPACE}\\Container;\nuse {NAMESPACE}\\Routes;\n\nStrayOutput::toStderr();\n\n"
+    );
+    // sea build checked that the letshark/ocean in vendor/ is its own
+    // version, so the extension must be that version too (ADR-0021).
+    let _ = write!(
+        out,
+        "$extension = Extension::problem(phpversion(Extension::NAME), {});\nif ($extension !== null) {{\n    fwrite(\\STDERR, \"ocean-worker: cannot start: {{$extension}}\\n\");\n    exit(1);\n}}\n\n",
+        quoted(OCEAN_VERSION)
     );
     if graph.envs.is_empty() {
         out.push_str("$container = Container::boot();\n");

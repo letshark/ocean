@@ -174,9 +174,29 @@ fn a_build_replaces_the_one_before() {
     std::fs::create_dir_all(root.join("out/nested")).expect("a directory");
     let (code, out, _) = sea(&root, &["--out", "out/nested/artifact"]);
     assert_eq!(code, Some(0), "{out}");
+    let worker = read(&root.join("out/nested/artifact/worker.php"));
+    assert!(worker.contains("require __DIR__ . '/../../../vendor/autoload.php';"));
+    // The extension at sea's version, checked before the container boots
+    // (ADR-0021); the hello app's artifact holds the case with #[Env].
+    let check = format!(
+        "$extension = Extension::problem(phpversion(Extension::NAME), '{}');\n\
+         if ($extension !== null) {{\n    \
+         fwrite(\\STDERR, \"ocean-worker: cannot start: {{$extension}}\\n\");\n    \
+         exit(1);\n}}\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    let at = worker
+        .find(&check)
+        .unwrap_or_else(|| panic!("{check}\nin\n{worker}"));
     assert!(
-        read(&root.join("out/nested/artifact/worker.php"))
-            .contains("require __DIR__ . '/../../../vendor/autoload.php';")
+        worker.contains("\nuse Ocean\\Worker\\Extension;\n"),
+        "{worker}"
+    );
+    assert!(
+        worker
+            .find("Container::boot()")
+            .is_some_and(|boot| boot > at),
+        "{worker}"
     );
     let _ = std::fs::remove_dir_all(&root);
 }

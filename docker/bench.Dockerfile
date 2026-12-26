@@ -25,6 +25,12 @@ ENV RUSTUP_HOME=/usr/local/rustup \
     COMPOSER_ALLOW_SUPERUSER=1 \
     COMPOSER_ROOT_VERSION=1.x-dev
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+# clang for bindgen: the `ocean` extension is built against this PHP's
+# headers (ADR-0021).
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends clang libclang-dev \
+    && rm -rf /var/lib/apt/lists/*
 COPY --from=rust /usr/local/rustup /usr/local/rustup
 COPY --from=rust /usr/local/cargo /usr/local/cargo
 COPY --from=composer /usr/bin/composer /usr/local/bin/composer
@@ -36,14 +42,18 @@ RUN rustup set auto-self-update disable && rustup toolchain install
 COPY . .
 # Ocean's class map, as an application's `composer install` writes it.
 RUN composer dump-autoload --no-dev --classmap-authoritative
-# Release binaries, as shipped (fat LTO). Touching the sources first: see
-# docker/ci.Dockerfile for why a shared target cache needs it.
+# Release binaries and the extension, as shipped (fat LTO); the extension
+# goes to /ext, laid out as the bench stage has it. Touching the sources
+# first: see docker/ci.Dockerfile for why a shared target cache needs it.
 ARG PHP_IMAGE
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/srv/target,id=ocean-bench-target-${PHP_IMAGE} \
     find crates Cargo.toml Cargo.lock -type f -exec touch {} + \
-    && cargo build --locked --release -p ocean-cli -p ocean-runtime \
-    && cp target/release/sea target/release/ocean-runtime /usr/local/bin/
+    && cargo build --locked --release -p ocean-cli -p ocean-runtime -p ocean-ext \
+    && cp target/release/sea target/release/ocean-runtime /usr/local/bin/ \
+    && install -D -m 644 target/release/libocean.so "/ext$(php-config --extension-dir)/ocean.so" \
+    && mkdir -p "/ext$PHP_INI_DIR/conf.d" \
+    && echo 'extension=ocean' >"/ext$PHP_INI_DIR/conf.d/docker-php-ext-ocean.ini"
 # Gate 1 included: the application builds only if it passes the check.
 RUN cd bench/app && sea build --include /srv/src
 
@@ -57,6 +67,7 @@ RUN printf '%s\n' \
         'opcache.jit_buffer_size=64M' \
         > "$PHP_INI_DIR/conf.d/zz-ocean-bench.ini"
 COPY --from=build /usr/local/bin/ocean-runtime /usr/local/bin/ocean-runtime
+COPY --from=build /ext/ /
 # The layout the artifact was built in: its worker loads
 # ../vendor/autoload.php, which loads /srv/vendor/autoload.php.
 COPY --from=build /srv/vendor /srv/vendor

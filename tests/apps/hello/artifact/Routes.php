@@ -27,7 +27,7 @@ use Ocean\Worker\RequestHandler;
 final readonly class Routes implements RequestHandler
 {
     /** The build id, the same as the manifest's. */
-    public const string BUILD = 'f9da6eb3da8da90f';
+    public const string BUILD = 'e6cb5dc258096436';
 
     /**
      * Each route's Action and the types of its parameters, in path order.

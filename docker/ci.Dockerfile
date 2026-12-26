@@ -100,8 +100,11 @@ RUN composer dump-autoload --dev --optimize --strict-psr
 # third-party crates stay cached, fingerprinted by their versions.
 #
 # The `ocean` extension is linted a second time with its conformance
-# probes, then built with them for its .phpt tests (crates/ocean-ext); the
-# build is copied out of the cache mount, which later steps cannot see.
+# probes, then built with them and loaded through an .ini before the
+# tests: every worker needs it at Ocean's version (ADR-0021), those of the
+# runtime's and sea dev's tests too, and its .phpt tests need the probes
+# (crates/ocean-ext). The build is copied out of the cache mount, which
+# later steps cannot see.
 #
 # Then the licences of every crate the shipped binaries (`sea`, the
 # runtime and the extension) and the analyzer they embed are built from:
@@ -114,15 +117,15 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && cargo fmt --all --check \
     && cargo clippy --locked --workspace --all-targets \
     && cargo clippy --locked -p ocean-ext --all-targets --features probes \
-    && cargo test --locked --workspace --no-fail-fast \
     && cargo build --locked -p ocean-ext --features probes \
     && install -D target/debug/libocean.so /opt/ocean-ext/ocean.so \
+    && echo 'extension=/opt/ocean-ext/ocean.so' >"$PHP_INI_DIR/conf.d/ocean.ini" \
+    && php -r 'exit(phpversion("ocean") === false ? 1 : 0);' \
+    && cargo test --locked --workspace --no-fail-fast \
     && cargo metadata --locked --format-version 1 >/tmp/metadata.json \
     && php docker/licenses.php /tmp/metadata.json ocean-analyzer ocean-cli ocean-runtime ocean-ext
-# The extension's .phpt tests, the extension loaded for them only: the
-# PHPUnit run and the runtime's test workers do not load it yet.
-RUN NO_INTERACTION=1 php /usr/src/php/run-tests.php -q --show-diff \
-        -d extension=/opt/ocean-ext/ocean.so crates/ocean-ext/phpt
+# The extension's .phpt tests, with the extension the .ini loads.
+RUN NO_INTERACTION=1 php /usr/src/php/run-tests.php -q --show-diff crates/ocean-ext/phpt
 RUN phpunit
 # The benchmark harness's parsers, against recorded wrk output and cgroup
 # trees (bench/fixtures).
@@ -141,8 +144,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 RUN NO_INTERACTION=1 \
     VALGRIND_OPTS="--leak-check=full --show-leak-kinds=definite --errors-for-leak-kinds=definite" \
-    php /usr/src/php/run-tests.php -q -m --show-diff \
-        -d extension=/opt/ocean-ext/ocean.so crates/ocean-ext/phpt
+    php /usr/src/php/run-tests.php -q -m --show-diff crates/ocean-ext/phpt
 
 # The default target, so it must stay the last stage: the CI build above,
 # without valgrind.

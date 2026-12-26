@@ -5,15 +5,16 @@
 //! runtime matches the route, PHP takes the Action of that route id from
 //! the compiled container (booted from the environment at worker start)
 //! and calls it with typed parameters (and the Request, for an Action that
-//! asks), and the Responder's answer goes back. Needs `php` on the PATH
-//! and the Composer autoloader at the repository root, which the app's
-//! own `vendor/autoload.php` loads.
+//! asks), and the Responder's answer goes back. Needs `php` on the PATH,
+//! with the `ocean` extension loaded at this version (ADR-0021), and the
+//! Composer autoloader at the repository root, which the app's own
+//! `vendor/autoload.php` loads.
 
 mod common;
 
 use std::time::Duration;
 
-use common::{Artifact, BIN, Runtime, find, get, logged, read_reply, send_body};
+use common::{Artifact, BIN, Runtime, events, find, get, logged, read_reply, send_body};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
@@ -151,6 +152,46 @@ async fn the_app_refuses_to_serve_another_build() {
         )),
         "{stderr}"
     );
+}
+
+/// PHP without the `ocean` extension (`php -n`, no ini file): the worker
+/// names it and the version it needs, before it boots the container, and
+/// the runtime does not start serving (ADR-0021). The other tests run with
+/// the extension loaded at this version, so a check that refused it would
+/// fail them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_without_the_extension_does_not_start() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let version = ocean_artifact::OCEAN_VERSION;
+    let wrapper = Artifact::empty();
+    let php = wrapper.dir.join("php-without-ini");
+    std::fs::write(&php, "#!/bin/sh\nexec php -n \"$@\"\n").expect("the wrapper is written");
+    std::fs::set_permissions(&php, std::fs::Permissions::from_mode(0o755))
+        .expect("the wrapper is executable");
+
+    let artifact = Artifact::built(BUILT);
+    let mut command = command(&artifact, ENV);
+    command.arg(format!("--php={}", php.display()));
+    let stderr = failed_start(command).await;
+    let line = format!(
+        "ocean-worker: cannot start: the ocean extension is not loaded, and letshark/ocean \
+         {version} needs it at version {version}; load it with extension=ocean (Ocean's images do)"
+    );
+    let said = find(&stderr, &line);
+    assert_eq!(said.len(), 1, "{line}\n{stderr}");
+    assert_eq!(said[0]["level"], "ERROR", "{stderr}");
+    assert_eq!(said[0]["target"], "php", "{stderr}");
+    // Before the container boots: the environment is complete here, and no
+    // other line comes from the worker.
+    assert!(
+        !events(&stderr).iter().any(|event| event["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("cannot boot"))),
+        "{stderr}"
+    );
+    assert_eq!(find(&stderr, "worker did not boot").len(), 1, "{stderr}");
+    assert!(!logged(&stderr, "listening"), "{stderr}");
 }
 
 /// Variables `#[Env]` parameters need are missing or malformed: the

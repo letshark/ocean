@@ -13,8 +13,9 @@
 # --reference is an image with the PHP the production images were made
 # from [ocean:build]: the image's PHP must load exactly its modules.
 #
-# 0. PHP: the reference's version and modules, the JIT on, no warning at
-#    start (a production image that lost a file fails here).
+# 0. PHP: the reference's version and modules, the `ocean` extension at
+#    the runtime's version (ADR-0021), the JIT on, no warning at start (a
+#    production image that lost a file fails here).
 # 1. Routes: /hello, /json and /sleep answered by PHP, /healthz and
 #    /readyz by the runtime; nothing in the log that looks like a PHP
 #    warning or error.
@@ -118,6 +119,11 @@ docker run --rm --entrypoint php "$reference" -m >"$scratch/modules.want" 2>&1
 php_run "$image" -m >"$scratch/modules.got"
 check "PHP loads exactly the modules of $reference ($(grep -c . "$scratch/modules.want") lines)" \
     diff "$scratch/modules.want" "$scratch/modules.got"
+runtime_version=$(docker run --rm "${hardened[@]}" "$image" --version 2>&1)
+runtime_version=${runtime_version#ocean-runtime }
+extension_version=$(php_run "$image" -r 'echo phpversion("ocean");')
+check "the ocean extension is loaded at the runtime's version ($runtime_version, got $extension_version)" \
+    test -n "$runtime_version" -a "$extension_version" = "$runtime_version"
 check "the JIT is on" test "$(php_run "$image" -r 'echo var_export(opcache_get_status(false)["jit"]["on"] ?? false, true);')" = true
 check "PHP starts without warnings" test "$(php_run "$image" -r 'echo 1;')" = 1
 

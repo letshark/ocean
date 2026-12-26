@@ -3,8 +3,8 @@
 //! a method body changed reloads the workers, a route added restarts the
 //! runtime, a build that fails leaves it serving, a tree created or
 //! replaced while it runs is watched, and a signal stops both.
-//! Needs `php` on the PATH and the Composer autoloader at the repository
-//! root.
+//! Needs `php` on the PATH, with the `ocean` extension loaded at this
+//! version (ADR-0021), and the Composer autoloader at the repository root.
 
 #![cfg(unix)]
 

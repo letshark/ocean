@@ -8,9 +8,10 @@
 //! after the runtime started inherits its state, including the epoll
 //! instance it would share with the parent and possibly a lock held at the
 //! fork. Every entry point that touches the runtime or the ticket table
-//! therefore calls [`ensure_owner`] first, before any lock, and module
-//! shutdown leaks the runtime in a forked child instead of stopping it. A
-//! fork before first use is safe: the child starts its own runtime.
+//! therefore calls [`ensure_owner`] first, before any lock; every handle
+//! that owns I/O is a [`ProcessBound`], leaked in a forked child; and
+//! module shutdown leaks the runtime there instead of stopping it. A fork
+//! before first use is safe: the child starts its own runtime.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -44,6 +45,53 @@ pub fn ensure_owner() -> Result<(), ExtensionError> {
         Ok(())
     } else {
         Err(ExtensionError::Forked { owner, current })
+    }
+}
+
+/// A value tied to this process's runtime: a channel, later a connection
+/// or a client (ADR-0021 point 6). Dropped normally in the process that
+/// created it; leaked in a forked child, because dropping it there would
+/// touch the parent's runtime: removing a socket from the epoll instance
+/// the two processes share would stop the parent from hearing of it.
+pub struct ProcessBound<T> {
+    value: Option<T>,
+    pid: u32,
+}
+
+impl<T> ProcessBound<T> {
+    pub fn new(value: T) -> Self {
+        Self {
+            value: Some(value),
+            pid: process::id(),
+        }
+    }
+
+    /// The value, unless this is a forked child.
+    ///
+    /// # Errors
+    ///
+    /// [`ExtensionError::Forked`] in a process other than the one that
+    /// created it.
+    pub fn get(&self) -> Result<&T, ExtensionError> {
+        ensure_owner()?;
+        let current = process::id();
+        match &self.value {
+            Some(value) if self.pid == current => Ok(value),
+            _ => Err(ExtensionError::Forked {
+                owner: self.pid,
+                current,
+            }),
+        }
+    }
+}
+
+impl<T> Drop for ProcessBound<T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.value.take()
+            && self.pid != process::id()
+        {
+            mem::forget(value);
+        }
     }
 }
 

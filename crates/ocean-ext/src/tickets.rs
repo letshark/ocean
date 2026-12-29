@@ -18,9 +18,11 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::mem;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use ext_php_rs::binary::Binary;
 use ext_php_rs::boxed::ZBox;
 use ext_php_rs::prelude::*;
 use ext_php_rs::types::ZendHashTable;
@@ -43,6 +45,11 @@ static TICKETS: LazyLock<Mutex<Tickets>> = LazyLock::new(|| Mutex::new(Tickets::
 /// thread itself.
 static FINISHED: Notify = Notify::const_new();
 
+/// Work that outlives the operation that started it: a frame being
+/// written is finished even if its operation is cancelled
+/// ([`spawn_background`]).
+static BACKGROUND: AtomicUsize = AtomicUsize::new(0);
+
 /// Registers this module's functions.
 pub fn register(module: ModuleBuilder) -> ModuleBuilder {
     module
@@ -62,16 +69,23 @@ struct Tickets {
 
 impl Tickets {
     /// Whether `wait()` should keep waiting: nothing to collect yet, but
-    /// something that may still finish.
+    /// something that may still finish, or work in the background that
+    /// needs the runtime to run.
     fn nothing_finished_yet(&self) -> bool {
-        self.finished.is_empty() && !self.running.is_empty()
+        self.finished.is_empty()
+            && (!self.running.is_empty() || BACKGROUND.load(Ordering::Acquire) > 0)
     }
 }
 
 /// What an operation produced, as plain Rust data.
-enum Outcome {
-    /// Done, with no value: a timer.
+pub enum Outcome {
+    /// Done, with no value: `null`.
     Done,
+    /// Bytes: a PHP string.
+    Bytes(Vec<u8>),
+    /// A failure: its code, an `int` (the stubs list the codes per
+    /// operation).
+    Failed(i64),
 }
 
 impl Outcome {
@@ -79,6 +93,8 @@ impl Outcome {
         let key = php_ticket(ticket)?;
         let inserted = match self {
             Self::Done => table.insert_at_index(key, ()),
+            Self::Bytes(bytes) => table.insert_at_index(key, Binary::new(bytes)),
+            Self::Failed(code) => table.insert_at_index(key, code),
         };
         inserted.map_err(|e| ExtensionError::Convert(e.to_string()))
     }
@@ -93,7 +109,12 @@ fn php_ticket(ticket: u64) -> Result<i64, ExtensionError> {
 }
 
 /// Spawns `operation` on the runtime and returns its ticket.
-fn start<F>(operation: F) -> Result<i64, ExtensionError>
+///
+/// # Errors
+///
+/// [`ExtensionError::Forked`] in a forked child, [`ExtensionError::Runtime`]
+/// if the runtime cannot start.
+pub fn start<F>(operation: F) -> Result<i64, ExtensionError>
 where
     F: Future<Output = Outcome> + Send + 'static,
 {
@@ -125,6 +146,34 @@ fn finish(ticket: u64, outcome: Outcome) {
         drop(tickets);
         FINISHED.notify_one();
     }
+}
+
+/// Spawns `work` beside the operations, from inside one: it runs to its
+/// end even if that operation is cancelled, and `wait()` keeps the
+/// runtime running while it does. Must be called inside the runtime.
+pub fn spawn_background<F>(work: F) -> JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    /// Counts the work while it is alive, dropped or not.
+    struct Running;
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            BACKGROUND.fetch_sub(1, Ordering::AcqRel);
+            // wait() checks again whether anything still needs it.
+            FINISHED.notify_one();
+        }
+    }
+
+    BACKGROUND.fetch_add(1, Ordering::AcqRel);
+    let running = Running;
+    tokio::spawn(async move {
+        let output = work.await;
+        drop(running);
+        output
+    })
 }
 
 /// Milliseconds from PHP: 0 or more.
@@ -166,7 +215,8 @@ pub fn timer(milliseconds: i64) -> Result<i64, ExtensionError> {
 /// Returns every operation that finished since the last call, as
 /// `[ticket => result]` in order of completion. Waits up to
 /// `milliseconds`, at most [`MAX_WAIT`], for the first one; returns an
-/// empty array at once if nothing is running.
+/// empty array at once if nothing is running, in an operation or in the
+/// background.
 ///
 /// # Errors
 ///

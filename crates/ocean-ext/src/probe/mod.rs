@@ -9,6 +9,7 @@
 
 use ext_php_rs::prelude::*;
 
+mod channel;
 mod errors;
 mod objects;
 mod scheduler;
@@ -19,6 +20,7 @@ pub fn register(module: ModuleBuilder) -> ModuleBuilder {
     let module = types::register(module);
     let module = objects::register(module);
     let module = scheduler::register(module);
+    let module = channel::register(module);
     errors::register(module)
 }
 

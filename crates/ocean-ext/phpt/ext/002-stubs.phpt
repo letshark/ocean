@@ -35,8 +35,13 @@ echo implode("\n", $registered), "\n";
 ?>
 --EXPECT--
 bool(true)
+final class Ocean\Ext\Channel
 final class Ocean\Ext\ExtensionException extends Exception implements Stringable, Throwable
 function Ocean\Ext\cancel(int $ticket): bool
+function Ocean\Ext\channel(int $input, int $output): Ocean\Ext\Channel
+function Ocean\Ext\read_frame(Ocean\Ext\Channel $channel): int
 function Ocean\Ext\timer(int $milliseconds): int
 function Ocean\Ext\version(): string
 function Ocean\Ext\wait(int $milliseconds): array
+function Ocean\Ext\write_frame(Ocean\Ext\Channel $channel, string $frame): int
+method Ocean\Ext\Channel::__construct() public

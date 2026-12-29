@@ -2,9 +2,9 @@
 //!
 //! It reports its version, and runs the scheduler's operations: tokio on
 //! the PHP thread, operations identified by tickets, and one `wait()` that
-//! collects every finished one (ADR-0004). The only operation so far is a
-//! timer; the worker's socket and the drivers follow (v0.2 plan, phases B
-//! and D).
+//! collects every finished one (ADR-0004). The operations so far are a
+//! timer and the worker's channel to the runtime; the drivers follow (v0.2
+//! plan, phase D).
 //!
 //! Its PHP surface lives in `Ocean\Ext\` and is internal: applications use
 //! the framework's classes, which wrap it. Every PHP name is set
@@ -15,7 +15,9 @@ use std::panic;
 
 use ext_php_rs::prelude::*;
 
+mod channel;
 mod error;
+mod fd;
 mod panic_hook;
 #[cfg(feature = "probes")]
 mod probe;
@@ -52,6 +54,7 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
         .shutdown_function(shutdown)
         .function(wrap_function!(version));
     let module = tickets::register(module);
+    let module = channel::register(module);
     #[cfg(feature = "probes")]
     let module = probe::register(module);
     module

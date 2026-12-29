@@ -39,6 +39,9 @@ pub enum ExtensionError {
     Runtime(io::Error),
     /// A result could not be converted to a PHP value.
     Convert(String),
+    /// A channel's descriptor is not open, or cannot be read and written
+    /// asynchronously.
+    Channel(io::Error),
     /// An argument outside its range: the function's PHP name, the
     /// argument's position and name, and what it must be.
     Argument {
@@ -57,6 +60,7 @@ impl ExtensionError {
             Self::Forked { .. } => 1,
             Self::Runtime(_) => 2,
             Self::Convert(_) => 3,
+            Self::Channel(_) => 4,
             Self::Argument { .. } => 0,
         }
     }
@@ -72,6 +76,7 @@ impl fmt::Display for ExtensionError {
             ),
             Self::Runtime(error) => write!(f, "cannot start the tokio runtime: {error}"),
             Self::Convert(reason) => write!(f, "cannot convert a result to PHP: {reason}"),
+            Self::Channel(error) => write!(f, "cannot open the channel: {error}"),
             // PHP's own wording for an argument out of range.
             Self::Argument {
                 function,

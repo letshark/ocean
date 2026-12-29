@@ -27,10 +27,15 @@ probes = []
 [dependencies]
 # Pinned exactly (ADR-0021): every upgrade passes phpt/probe first.
 ext-php-rs = "=0.17.4"
+# Duplicates the descriptors of the worker's channel (src/fd.rs). Already
+# in the lock file, through tokio.
+libc = "0.2"
 # The scheduler's runtime (ADR-0004): `current_thread` only (`rt`), driven
 # by the PHP thread inside wait(); timers (`time`); the wake-up of wait()
-# (`sync`). Already in the lock file through the runtime and sea.
-tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
+# and the channel's locks (`sync`); the channel's socket (`net`) and its
+# reads and writes (`io-util`). Already in the lock file through the
+# runtime and sea.
+tokio = { version = "1", default-features = false, features = ["io-util", "net", "rt", "sync", "time"] }
 
 [lints]
 workspace = true

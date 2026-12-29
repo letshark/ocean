@@ -1920,6 +1920,7 @@ name = "ocean-ext"
 version = "0.1.1"
 dependencies = [
  "ext-php-rs",
+ "libc",
  "tokio",
 ]
 

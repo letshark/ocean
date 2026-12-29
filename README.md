@@ -62,7 +62,8 @@ an exact version, converts values, objects, errors and panics
 first. The scheduler's tests (`crates/ocean-ext/phpt/scheduler`) cover
 its tickets, its wait, cancellation, signals and fork; those of signals
 and fork need `pcntl`, which the CI image has and the production images
-do not.
+do not. The PHP scheduler's PHPUnit tests (`tests/php/Async`) run on
+the extension and skip without it.
 
 PHPUnit runs as the official PHAR, pinned by checksum in
 `docker/ci.Dockerfile`. It is not a Composer dependency, and workers never

@@ -59,7 +59,10 @@ The extension is built against PHP's headers, with clang for its
 bindings. Its tests include probes that pin how ext-php-rs, pinned to
 an exact version, converts values, objects, errors and panics
 (`crates/ocean-ext/phpt/probe`); an upgrade of ext-php-rs passes them
-first.
+first. The scheduler's tests (`crates/ocean-ext/phpt/scheduler`) cover
+its tickets, its wait, cancellation, signals and fork; those of signals
+and fork need `pcntl`, which the CI image has and the production images
+do not.
 
 PHPUnit runs as the official PHAR, pinned by checksum in
 `docker/ci.Dockerfile`. It is not a Composer dependency, and workers never

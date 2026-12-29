@@ -27,6 +27,10 @@ probes = []
 [dependencies]
 # Pinned exactly (ADR-0021): every upgrade passes phpt/probe first.
 ext-php-rs = "=0.17.4"
+# The scheduler's runtime (ADR-0004): `current_thread` only (`rt`), driven
+# by the PHP thread inside wait(); timers (`time`); the wake-up of wait()
+# (`sync`). Already in the lock file through the runtime and sea.
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
 
 [lints]
 workspace = true

@@ -35,4 +35,8 @@ echo implode("\n", $registered), "\n";
 ?>
 --EXPECT--
 bool(true)
+final class Ocean\Ext\ExtensionException extends Exception implements Stringable, Throwable
+function Ocean\Ext\cancel(int $ticket): bool
+function Ocean\Ext\timer(int $milliseconds): int
 function Ocean\Ext\version(): string
+function Ocean\Ext\wait(int $milliseconds): array

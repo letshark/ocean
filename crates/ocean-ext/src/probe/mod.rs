@@ -11,12 +11,14 @@ use ext_php_rs::prelude::*;
 
 mod errors;
 mod objects;
+mod scheduler;
 mod types;
 
 /// Registers the probes' functions and classes.
 pub fn register(module: ModuleBuilder) -> ModuleBuilder {
     let module = types::register(module);
     let module = objects::register(module);
+    let module = scheduler::register(module);
     errors::register(module)
 }
 

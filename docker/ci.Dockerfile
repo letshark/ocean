@@ -56,8 +56,14 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # clang for bindgen, which generates the `ocean` extension's bindings from
 # this image's PHP headers (ADR-0021); run-tests.php for its .phpt tests,
 # from the PHP sources the image carries.
+#
+# pcntl for the scheduler's .phpt tests of signals and fork (ADR-0004
+# point 4, ADR-0021 point 6), in this image only: the production images
+# and workers do not use it. docker-php-ext-install removes the PHP
+# sources it extracted, so it runs before they are extracted for good.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends clang libclang-dev \
+    && apt-get install -y --no-install-recommends clang libclang-dev $PHPIZE_DEPS \
+    && docker-php-ext-install pcntl \
     && rm -rf /var/lib/apt/lists/* \
     && docker-php-source extract
 COPY --from=rust /usr/local/rustup /usr/local/rustup
@@ -135,7 +141,9 @@ RUN bash bench/test-lib.sh
 # memory access at the Rust <-> Zend boundary (ADR-0021). Slow, so not the
 # default. run-tests.php starts `valgrind -q` without --leak-check=full,
 # which reports invalid access but no leaks; VALGRIND_OPTS adds leak
-# detection (spike S1, finding 14).
+# detection (spike S1, finding 14). A child of pcntl_fork() inherits
+# allocations that only the parent's runtime points to, so valgrind stays
+# silent in it until it execs (spike S3, step 7).
 #
 #   docker build -f docker/ci.Dockerfile --target memcheck .
 FROM ci AS memcheck
@@ -143,7 +151,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends valgrind \
     && rm -rf /var/lib/apt/lists/*
 RUN NO_INTERACTION=1 \
-    VALGRIND_OPTS="--leak-check=full --show-leak-kinds=definite --errors-for-leak-kinds=definite" \
+    VALGRIND_OPTS="--leak-check=full --show-leak-kinds=definite --errors-for-leak-kinds=definite --child-silent-after-fork=yes" \
     php /usr/src/php/run-tests.php -q -m --show-diff crates/ocean-ext/phpt
 
 # The default target, so it must stay the last stage: the CI build above,

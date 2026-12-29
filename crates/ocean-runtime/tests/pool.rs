@@ -309,8 +309,9 @@ async fn workers_that_cannot_boot_fail_the_start() {
 
     for (mode, expected) in [
         ("exit-at-boot", "Exited"),
-        ("version-1", "UnsupportedVersion(1)"),
+        ("version-2", "UnsupportedVersion(2)"),
         ("other-build", "OtherBuild"),
+        ("other-extension", "OtherExtension"),
         ("never-ready", "NotReady"),
     ] {
         let started = Instant::now();
@@ -320,8 +321,16 @@ async fn workers_that_cannot_boot_fail_the_start() {
             .unwrap_or_else(|| panic!("{mode}: the start succeeded"));
         let matches = match &error {
             PoolError::Boot(BootError::Exited) => expected == "Exited",
-            PoolError::Boot(BootError::Frame(FrameError::UnsupportedVersion(1))) => {
-                expected == "UnsupportedVersion(1)"
+            PoolError::Boot(BootError::Frame(FrameError::UnsupportedVersion(2))) => {
+                expected == "UnsupportedVersion(2)"
+            }
+            PoolError::Boot(BootError::OtherExtension {
+                expected: runtime,
+                found,
+            }) => {
+                expected == "OtherExtension"
+                    && runtime == env!("CARGO_PKG_VERSION")
+                    && found == "0.0.0-other"
             }
             PoolError::Boot(BootError::OtherBuild {
                 expected: serves,

@@ -16,7 +16,7 @@ use Ocean\Result;
 final readonly class Codec
 {
     /** The protocol version this worker speaks, announced in the ready frame. */
-    public const int PROTOCOL_VERSION = 2;
+    public const int PROTOCOL_VERSION = 3;
 
     /** Largest accepted payload, the same limit as the runtime's. */
     public const int MAX_PAYLOAD = 16 * 1024 * 1024;
@@ -25,6 +25,8 @@ final readonly class Codec
     private const int KIND_RESPONSE = 2;
     private const int KIND_READY = 3;
     private const int KIND_STOP = 4;
+    private const int KIND_CANCEL = 5;
+    private const int KIND_CANCELLED = 6;
 
     private const int PARAM_INT = 1;
     private const int PARAM_STRING = 2;
@@ -32,7 +34,7 @@ final readonly class Codec
     /**
      * Decodes a payload (without the length prefix) sent by the runtime.
      *
-     * @return Result<RequestFrame|StopFrame, FrameError>
+     * @return Result<RequestFrame|StopFrame|CancelFrame, FrameError>
      */
     public static function decodeRuntimeMessage(string $payload): Result
     {
@@ -43,6 +45,7 @@ final readonly class Codec
             null => FrameError::Truncated,
             self::KIND_REQUEST => self::takeRequest($payload, $offset),
             self::KIND_STOP => new StopFrame(),
+            self::KIND_CANCEL => self::takeCancel($payload, $offset),
             default => FrameError::UnexpectedKind,
         };
         if ($message instanceof FrameError) {
@@ -83,14 +86,26 @@ final readonly class Codec
 
     /**
      * The frame a worker sends once, after it booted and before the first
-     * request: the protocol version, and the id of the artifact build the
-     * worker loaded, which the runtime compares with the build it serves.
+     * request: the protocol version, the id of the artifact build the
+     * worker loaded, and the version of the ocean extension it runs on
+     * (phpversion('ocean')). The runtime compares the build with the one it
+     * serves, and the extension's version with its own.
      */
-    public static function readyFrame(string $build): string
+    public static function readyFrame(string $build, string $extension): string
     {
-        $payload = pack('CnN', self::KIND_READY, self::PROTOCOL_VERSION, \strlen($build)) . $build;
+        $payload = pack('CnN', self::KIND_READY, self::PROTOCOL_VERSION, \strlen($build)) . $build
+            . pack('N', \strlen($extension)) . $extension;
 
         return pack('N', \strlen($payload)) . $payload;
+    }
+
+    /**
+     * The frame that tells the runtime the worker ended request $requestId
+     * (CancelFrame::$id) and sends no response for it.
+     */
+    public static function cancelledFrame(int $requestId): string
+    {
+        return pack('NCJ', 9, self::KIND_CANCELLED, $requestId);
     }
 
     /**
@@ -149,6 +164,13 @@ final readonly class Codec
         return new RequestFrame($id, $route, $params, $method, $target, $headers, $body);
     }
 
+    private static function takeCancel(string $payload, int &$offset): CancelFrame|FrameError
+    {
+        $id = self::takeU64($payload, $offset);
+
+        return $id === null ? FrameError::Truncated : new CancelFrame($id);
+    }
+
     /**
      * One route parameter: a kind byte and a byte field. An int travels as
      * its canonical decimal text, which the runtime checked fits 64 bits;
@@ -183,8 +205,8 @@ final readonly class Codec
 
     /**
      * null when the payload ends inside the integer. A value above
-     * PHP_INT_MAX reads as negative, which only matters for an id the
-     * response echoes back unchanged.
+     * PHP_INT_MAX reads as negative, which only matters for an id that
+     * goes back to the runtime unchanged.
      */
     private static function takeU64(string $payload, int &$offset): ?int
     {

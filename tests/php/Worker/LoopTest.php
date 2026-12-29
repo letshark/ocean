@@ -32,12 +32,25 @@ final class LoopTest extends TestCase
         );
 
         self::assertTrue($run['result']->isOk());
-        self::assertSame(Codec::readyFrame('b1'), self::frame($run, 0));
+        self::assertSame(Codec::readyFrame('b1', 'e1'), self::frame($run, 0));
         self::assertSame(
             [[200, [['x-target', '/a']], 'GET '], [200, [['x-target', '/b']], 'POST body']],
             array_map(self::decodeResponse(...), \array_slice($run['frames'], 1)),
         );
         self::assertSame([1, 2], array_map(self::responseId(...), \array_slice($run['frames'], 1)), 'each response carries its request id');
+        self::assertSame('', $run['log']);
+    }
+
+    public function testIgnoresACancelForARequestItAlreadyAnswered(): void
+    {
+        $run = self::runLoop(
+            self::request(1, 'GET', '/a') . self::cancel(1) . self::cancel(99) . self::request(2, 'GET', '/b') . self::STOP,
+            self::handler(static fn (RequestFrame $request): ResponseFrame => new ResponseFrame(200, [], $request->target)),
+        );
+
+        self::assertTrue($run['result']->isOk());
+        self::assertSame([1, 2], array_map(self::responseId(...), \array_slice($run['frames'], 1)));
+        self::assertSame([[200, [], '/a'], [200, [], '/b']], array_map(self::decodeResponse(...), \array_slice($run['frames'], 1)));
         self::assertSame('', $run['log']);
     }
 
@@ -103,7 +116,7 @@ final class LoopTest extends TestCase
         $called = false;
 
         try {
-            $loop = new Loop(new FrameStream(self::memory(self::request(1, 'GET', '/'))), new FrameStream($readOnly), self::memory(''), 'b1');
+            $loop = new Loop(new FrameStream(self::memory(self::request(1, 'GET', '/'))), new FrameStream($readOnly), self::memory(''), 'b1', 'e1');
             $result = $loop->run(self::handler(static function () use (&$called): ResponseFrame {
                 $called = true;
 
@@ -127,7 +140,7 @@ final class LoopTest extends TestCase
     {
         $output = self::memory('');
         $log = self::memory('');
-        $result = (new Loop(new FrameStream(self::memory($input)), new FrameStream($output), $log, 'b1'))->run($handler);
+        $result = (new Loop(new FrameStream(self::memory($input)), new FrameStream($output), $log, 'b1', 'e1'))->run($handler);
 
         rewind($output);
         $written = stream_get_contents($output);
@@ -183,6 +196,12 @@ final class LoopTest extends TestCase
             . pack('N', \strlen($body)) . $body;
 
         return pack('N', \strlen($payload)) . $payload;
+    }
+
+    /** A cancel frame for request $id, as the runtime sends it. */
+    private static function cancel(int $id): string
+    {
+        return pack('NCJ', 9, 5, $id);
     }
 
     /**

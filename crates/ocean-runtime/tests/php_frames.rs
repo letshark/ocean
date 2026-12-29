@@ -1,6 +1,7 @@
-//! Cross-language test: Rust encodes request and stop frames, a real PHP
-//! process decodes them with `Ocean\Worker\Frame` and answers with response
-//! frames, and Rust decodes those. Needs `php` on the PATH and the Composer
+//! Cross-language test: Rust encodes request, cancel and stop frames, a
+//! real PHP process decodes them with `Ocean\Worker\Frame` and answers with
+//! response and cancelled frames, and Rust decodes those. Needs `php` on the
+//! PATH with the `ocean` extension of this version loaded, and the Composer
 //! autoloader (`composer dump-autoload --dev`) at the repository root.
 
 use std::future::Future;
@@ -51,7 +52,8 @@ impl EchoWorker {
         assert_eq!(
             worker.receive().await,
             WorkerMessage::Ready {
-                build: Bytes::from_static(b"echo")
+                build: Bytes::from_static(b"echo"),
+                extension: Bytes::from_static(env!("CARGO_PKG_VERSION").as_bytes()),
             }
         );
         worker
@@ -196,6 +198,23 @@ async fn php_echoes_requests_unchanged_and_stops_on_a_stop_frame() {
         let case = request(&format!("/n/{i}"), vec![], Bytes::from(i.to_string()));
         assert_eq!(worker.exchange(&case).await, echoed(&case));
     }
+
+    worker.send(&frame::stop_frame()).await;
+    worker.assert_exits_cleanly().await;
+}
+
+#[tokio::test]
+async fn php_answers_a_cancel_with_cancelled_for_the_same_id() {
+    let mut worker = EchoWorker::start().await;
+    // Ids above PHP's int range too, which PHP reads as negative.
+    for id in [1, 1 << 32, u64::MAX - 1, u64::MAX] {
+        worker.send(&frame::cancel_frame(id)).await;
+        assert_eq!(worker.receive().await, WorkerMessage::Cancelled { id });
+    }
+
+    // Requests and cancels share the channel and keep their boundaries.
+    let case = request("/after", vec![], Bytes::from_static(b"2"));
+    assert_eq!(worker.exchange(&case).await, echoed(&case));
 
     worker.send(&frame::stop_frame()).await;
     worker.assert_exits_cleanly().await;

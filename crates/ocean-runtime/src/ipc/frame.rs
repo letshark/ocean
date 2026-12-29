@@ -12,13 +12,17 @@
 //! | --- | --- | --- |
 //! | 1 request | runtime to worker | request id (`u64`), route id (`u32`), parameter count (`u16`), parameters, method, target, header count (`u32`), name/value pairs, body |
 //! | 2 response | worker to runtime | request id (`u64`), status (`u16`), header count (`u32`), name/value pairs, body |
-//! | 3 ready | worker to runtime | protocol version (`u16`), build id; sent once, after the worker booted |
+//! | 3 ready | worker to runtime | protocol version (`u16`), build id, extension version; sent once, after the worker booted |
 //! | 4 stop | runtime to worker | none; the worker finishes and exits |
+//! | 5 cancel | runtime to worker | request id (`u64`) |
+//! | 6 cancelled | worker to runtime | request id (`u64`) |
 //!
 //! A parameter is a kind byte (1 int, 2 string) and a byte field: an int as
 //! its canonical decimal text, a string as its bytes. The response echoes
-//! the request's id; the ready frame names the artifact build the worker
-//! loaded (ADR-0015, version 2).
+//! the request's id. The ready frame names the artifact build the worker
+//! loaded and the version of the `ocean` extension it runs on. `cancel`
+//! asks the worker to end a request in flight, and `cancelled` says it did
+//! (ADR-0015, version 3).
 //!
 //! A new kind or field needs a new [`PROTOCOL_VERSION`]. The PHP side is
 //! `src/Worker/Frame/` (`Ocean\Worker\Frame\Codec`).
@@ -30,7 +34,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The protocol version this runtime speaks. A worker announces its version
 /// in the ready frame; any other version is refused.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Largest accepted payload, so a corrupt length cannot trigger a huge
 /// allocation.
@@ -40,6 +44,8 @@ const KIND_REQUEST: u8 = 1;
 const KIND_RESPONSE: u8 = 2;
 const KIND_READY: u8 = 3;
 const KIND_STOP: u8 = 4;
+const KIND_CANCEL: u8 = 5;
+const KIND_CANCELLED: u8 = 6;
 
 const PARAM_INT: u8 = 1;
 const PARAM_STRING: u8 = 2;
@@ -85,12 +91,20 @@ pub struct Response {
 /// What a worker can send to the runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerMessage {
-    /// The worker booted, speaks [`PROTOCOL_VERSION`], and loaded the
-    /// artifact build with this id.
+    /// The worker booted and speaks [`PROTOCOL_VERSION`].
     Ready {
+        /// The id of the artifact build it loaded.
         build: Bytes,
+        /// The version of the `ocean` extension it runs on, as
+        /// `phpversion('ocean')` gives it.
+        extension: Bytes,
     },
     Response(Response),
+    /// The worker ended request `id` after a [`cancel_frame`], and sends
+    /// no response for it.
+    Cancelled {
+        id: u64,
+    },
 }
 
 /// Why a frame or payload was refused.
@@ -198,6 +212,16 @@ pub fn stop_frame() -> Bytes {
     Bytes::from_static(&[0, 0, 0, 1, KIND_STOP])
 }
 
+/// The frame that asks a worker to end request `id`.
+#[must_use]
+pub fn cancel_frame(id: u64) -> Bytes {
+    let mut frame = BytesMut::with_capacity(4 + 1 + 8);
+    put_len(&mut frame, 1 + 8);
+    frame.put_u8(KIND_CANCEL);
+    frame.put_u64(id);
+    frame.freeze()
+}
+
 impl WorkerMessage {
     /// Decodes a payload (without the length prefix) sent by a worker.
     /// Fields share the payload's memory; nothing is copied.
@@ -216,9 +240,13 @@ impl WorkerMessage {
                 }
                 Self::Ready {
                     build: take_field(&mut payload)?,
+                    extension: take_field(&mut payload)?,
                 }
             }
             KIND_RESPONSE => Self::Response(take_response(&mut payload)?),
+            KIND_CANCELLED => Self::Cancelled {
+                id: take_u64(&mut payload)?,
+            },
             kind => return Err(FrameError::UnexpectedKind(kind)),
         };
         if payload.has_remaining() {
@@ -263,7 +291,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Opti
 }
 
 fn take_response(payload: &mut Bytes) -> Result<Response, FrameError> {
-    let id = payload.try_get_u64().map_err(|_| FrameError::Truncated)?;
+    let id = take_u64(payload)?;
     let status = take_u16(payload)?;
     let count = take_u32(payload)?;
     // Each pair needs at least 8 bytes, so a bogus count cannot reserve more
@@ -299,6 +327,10 @@ fn take_u8(payload: &mut Bytes) -> Result<u8, FrameError> {
 
 fn take_u16(payload: &mut Bytes) -> Result<u16, FrameError> {
     payload.try_get_u16().map_err(|_| FrameError::Truncated)
+}
+
+fn take_u64(payload: &mut Bytes) -> Result<u64, FrameError> {
+    payload.try_get_u64().map_err(|_| FrameError::Truncated)
 }
 
 fn take_u32(payload: &mut Bytes) -> Result<usize, FrameError> {
@@ -348,8 +380,20 @@ mod tests {
 
     const READY_PAYLOAD: &[u8] = &[
         3, // kind: ready
-        0, 2, // protocol version
+        0, 3, // protocol version
         0, 0, 0, 2, b'b', b'1', // build id
+        0, 0, 0, 5, b'0', b'.', b'2', b'.', b'0', // extension version
+    ];
+
+    const CANCEL_FRAME: &[u8] = &[
+        0, 0, 0, 9, // payload length
+        5, // kind: cancel
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, // request id
+    ];
+
+    const CANCELLED_PAYLOAD: &[u8] = &[
+        6, // kind: cancelled
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, // request id
     ];
 
     fn request() -> Request {
@@ -381,6 +425,25 @@ mod tests {
     }
 
     #[test]
+    fn cancel_frame_layout() {
+        assert_eq!(&cancel_frame(u64::MAX - 1)[..], CANCEL_FRAME);
+    }
+
+    #[test]
+    fn cancelled_decodes() {
+        assert_eq!(
+            WorkerMessage::decode(Bytes::from_static(CANCELLED_PAYLOAD)),
+            Ok(WorkerMessage::Cancelled { id: u64::MAX - 1 })
+        );
+        let mut trailing = CANCELLED_PAYLOAD.to_vec();
+        trailing.push(0);
+        assert_eq!(
+            WorkerMessage::decode(Bytes::from(trailing)),
+            Err(FrameError::TrailingBytes(1))
+        );
+    }
+
+    #[test]
     fn response_decodes() {
         assert_eq!(
             WorkerMessage::decode(Bytes::from_static(RESPONSE_PAYLOAD)),
@@ -398,12 +461,18 @@ mod tests {
         assert_eq!(
             WorkerMessage::decode(Bytes::from_static(READY_PAYLOAD)),
             Ok(WorkerMessage::Ready {
-                build: Bytes::from_static(b"b1")
+                build: Bytes::from_static(b"b1"),
+                extension: Bytes::from_static(b"0.2.0"),
             })
         );
-        // A version 1 worker's ready frame has no build id: the version is
-        // what it is refused for.
-        for (payload, version) in [(&[3, 0, 1][..], 1), (&[3, 0, 3, 9, 9][..], 3)] {
+        // Earlier versions' ready frames lack fields of this one's: the
+        // version is what they are refused for. Version 2's ends after the
+        // build id.
+        for (payload, version) in [
+            (&[3, 0, 1][..], 1),
+            (&[3, 0, 2, 0, 0, 0, 2, b'b', b'1'][..], 2),
+            (&[3, 0, 4, 9, 9][..], 4),
+        ] {
             assert_eq!(
                 WorkerMessage::decode(Bytes::from_static(payload)),
                 Err(FrameError::UnsupportedVersion(version))
@@ -423,7 +492,7 @@ mod tests {
 
     #[test]
     fn every_truncation_is_refused() {
-        for payload in [RESPONSE_PAYLOAD, READY_PAYLOAD] {
+        for payload in [RESPONSE_PAYLOAD, READY_PAYLOAD, CANCELLED_PAYLOAD] {
             for cut in 0..payload.len() {
                 assert_eq!(
                     WorkerMessage::decode(Bytes::copy_from_slice(&payload[..cut])),
@@ -436,7 +505,7 @@ mod tests {
 
     #[test]
     fn kinds_a_worker_does_not_send_are_refused() {
-        for kind in [0, KIND_REQUEST, KIND_STOP, 5, 0xff] {
+        for kind in [0, KIND_REQUEST, KIND_STOP, KIND_CANCEL, 7, 0xff] {
             let mut payload = RESPONSE_PAYLOAD.to_vec();
             payload[0] = kind;
             assert_eq!(
@@ -523,12 +592,17 @@ mod tests {
     async fn write_then_read_round_trips() {
         let mut wire = Vec::new();
         write_frame(&mut wire, REQUEST_FRAME).await.unwrap();
+        write_frame(&mut wire, &cancel_frame(3)).await.unwrap();
         write_frame(&mut wire, &stop_frame()).await.unwrap();
 
         let mut stream = &wire[..];
         assert_eq!(
             read_frame(&mut stream).await.unwrap().as_deref(),
             Some(&REQUEST_FRAME[4..])
+        );
+        assert_eq!(
+            read_frame(&mut stream).await.unwrap().as_deref(),
+            Some(&[KIND_CANCEL, 0, 0, 0, 0, 0, 0, 0, 3][..])
         );
         assert_eq!(
             read_frame(&mut stream).await.unwrap().as_deref(),

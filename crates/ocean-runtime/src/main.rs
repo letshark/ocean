@@ -13,7 +13,7 @@ use ocean_artifact::Artifact;
 use ocean_runtime::config::{Command, Config, USAGE, WorkerConfig};
 use ocean_runtime::http::{self, App, Drain};
 use ocean_runtime::ipc::pool::{
-    BootError, DEFAULT_STOP_TIMEOUT, Pool, PoolError, PoolOptions, WorkerCommand,
+    BootError, DEFAULT_STOP_TIMEOUT, EXTENSION_HINT, Pool, PoolError, PoolOptions, WorkerCommand,
 };
 use ocean_runtime::router::Router;
 use ocean_runtime::{health, log, tls};
@@ -200,6 +200,15 @@ async fn start_pool(artifact: &Artifact, workers: &WorkerConfig) -> Option<Arc<P
                 %script,
                 %error,
                 hint = "the artifact's manifest and its worker code come from different builds: rebuild the artifact",
+                "cannot start the PHP workers"
+            );
+            None
+        }
+        Err(error @ PoolError::Boot(BootError::OtherExtension { .. })) => {
+            error!(
+                %script,
+                %error,
+                hint = EXTENSION_HINT,
                 "cannot start the PHP workers"
             );
             None

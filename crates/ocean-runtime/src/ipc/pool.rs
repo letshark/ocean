@@ -138,6 +138,10 @@ pub struct PoolOptions {
     /// The artifact build the runtime serves. A worker that announces
     /// another build in its ready frame is refused (ADR-0015).
     pub build: Bytes,
+    /// The version of the `ocean` extension a worker must run on: the
+    /// runtime's own, by default. A worker that announces another in its
+    /// ready frame is refused (ADR-0015 version 3, ADR-0021).
+    pub extension: Bytes,
     /// Longest a worker may take for one request before it is killed and
     /// replaced.
     pub request_timeout: Duration,
@@ -157,12 +161,16 @@ impl PoolOptions {
         Self {
             size,
             build,
+            extension: Bytes::from_static(env!("CARGO_PKG_VERSION").as_bytes()),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             boot_timeout: DEFAULT_BOOT_TIMEOUT,
             max_rss: None,
         }
     }
 }
+
+/// What to do about [`BootError::OtherExtension`], for the log.
+pub const EXTENSION_HINT: &str = "the PHP that runs the workers loads another ocean extension than this runtime's version: install the ocean extension of this runtime's version";
 
 /// Default for the stop timeout of [`Pool::shutdown`] and of workers stopped
 /// for their memory: how long a worker gets to exit after the stop frame.
@@ -251,8 +259,12 @@ pub enum BootError {
     /// Its first frame does not decode, or announces another protocol
     /// version.
     Frame(FrameError),
-    /// Its first frame is a response, not the ready frame.
+    /// Its first frame answers a request (a response or `cancelled`), not
+    /// the ready frame.
     UnexpectedResponse,
+    /// It runs on another version of the `ocean` extension than the
+    /// runtime's; `found` is empty when it has none.
+    OtherExtension { expected: Bytes, found: Bytes },
     /// It loaded another artifact build than the one the runtime serves.
     OtherBuild { expected: Bytes, found: Bytes },
     /// Reading its first frame failed.
@@ -265,7 +277,18 @@ impl fmt::Display for BootError {
             Self::Exited => f.write_str("it exited before reporting ready"),
             Self::NotReady(after) => write!(f, "it was not ready within {after:?}"),
             Self::Frame(error) => write!(f, "its ready frame is invalid: {error}"),
-            Self::UnexpectedResponse => f.write_str("it sent a response before reporting ready"),
+            Self::UnexpectedResponse => f.write_str("it answered a request before reporting ready"),
+            Self::OtherExtension { expected, found } if found.is_empty() => write!(
+                f,
+                "it runs without the ocean extension, which the runtime needs at version {}",
+                String::from_utf8_lossy(expected)
+            ),
+            Self::OtherExtension { expected, found } => write!(
+                f,
+                "it runs on the ocean extension {}, the runtime needs version {}",
+                String::from_utf8_lossy(found),
+                String::from_utf8_lossy(expected)
+            ),
             Self::OtherBuild { expected, found } => write!(
                 f,
                 "it loaded build {}, the runtime serves build {}",
@@ -292,6 +315,9 @@ pub enum PoolError {
     Frame(FrameError),
     /// The worker sent a second ready frame instead of an answer.
     UnexpectedReady,
+    /// The worker sent `cancelled` for a request. The pool sends no
+    /// `cancel` yet, so no `cancelled` is expected.
+    UnexpectedCancelled(u64),
     /// The worker answered another request than the one it was sent.
     OtherRequest { expected: u64, found: u64 },
     /// The worker did not answer within the request timeout.
@@ -312,6 +338,9 @@ impl fmt::Display for PoolError {
             Self::WorkerExited => f.write_str("worker exited without answering"),
             Self::Frame(error) => write!(f, "invalid frame: {error}"),
             Self::UnexpectedReady => f.write_str("worker sent a ready frame instead of an answer"),
+            Self::UnexpectedCancelled(id) => {
+                write!(f, "worker cancelled request {id}, which was not cancelled")
+            }
             Self::OtherRequest { expected, found } => {
                 write!(f, "worker answered request {found} instead of {expected}")
             }
@@ -379,12 +408,24 @@ impl Worker {
         let boot_timeout = pool.options.boot_timeout;
         let ready = match tokio::time::timeout(boot_timeout, frame::read_frame(&mut output)).await {
             Ok(Ok(Some(payload))) => match WorkerMessage::decode(payload) {
-                Ok(WorkerMessage::Ready { build }) if build == pool.options.build => Ok(()),
-                Ok(WorkerMessage::Ready { build }) => Err(BootError::OtherBuild {
+                // The extension first: a worker of another Ocean version
+                // is refused for that, whatever build it loaded.
+                Ok(WorkerMessage::Ready { extension, .. })
+                    if extension != pool.options.extension =>
+                {
+                    Err(BootError::OtherExtension {
+                        expected: pool.options.extension.clone(),
+                        found: extension,
+                    })
+                }
+                Ok(WorkerMessage::Ready { build, .. }) if build == pool.options.build => Ok(()),
+                Ok(WorkerMessage::Ready { build, .. }) => Err(BootError::OtherBuild {
                     expected: pool.options.build.clone(),
                     found: build,
                 }),
-                Ok(WorkerMessage::Response(_)) => Err(BootError::UnexpectedResponse),
+                Ok(WorkerMessage::Response(_) | WorkerMessage::Cancelled { .. }) => {
+                    Err(BootError::UnexpectedResponse)
+                }
                 Err(error) => Err(BootError::Frame(error)),
             },
             Ok(Ok(None)) => Err(BootError::Exited),
@@ -462,6 +503,7 @@ impl Worker {
                 found: response.id,
             }),
             WorkerMessage::Ready { .. } => Err(PoolError::UnexpectedReady),
+            WorkerMessage::Cancelled { id } => Err(PoolError::UnexpectedCancelled(id)),
         }
     }
 
@@ -1037,6 +1079,14 @@ impl Pool {
                                 hint = "the artifact changed under the running runtime: restart it to serve the new build",
                                 "cannot replace the worker"
                             );
+                        } else if let PoolError::Boot(BootError::OtherExtension { .. }) = error {
+                            error!(
+                                worker = pid,
+                                %error,
+                                retry_in = ?backoff,
+                                hint = EXTENSION_HINT,
+                                "cannot replace the worker"
+                            );
                         } else {
                             error!(worker = pid, %error, retry_in = ?backoff, "cannot replace the worker");
                         }
@@ -1217,7 +1267,27 @@ mod tests {
         );
         assert_eq!(
             PoolError::Boot(BootError::Frame(FrameError::UnsupportedVersion(1))).to_string(),
-            "PHP worker did not boot: its ready frame is invalid: worker speaks protocol version 1, the runtime speaks 2"
+            "PHP worker did not boot: its ready frame is invalid: worker speaks protocol version 1, the runtime speaks 3"
+        );
+        assert_eq!(
+            PoolError::Boot(BootError::OtherExtension {
+                expected: Bytes::from_static(b"0.2.0"),
+                found: Bytes::from_static(b"0.1.9"),
+            })
+            .to_string(),
+            "PHP worker did not boot: it runs on the ocean extension 0.1.9, the runtime needs version 0.2.0"
+        );
+        assert_eq!(
+            PoolError::Boot(BootError::OtherExtension {
+                expected: Bytes::from_static(b"0.2.0"),
+                found: Bytes::new(),
+            })
+            .to_string(),
+            "PHP worker did not boot: it runs without the ocean extension, which the runtime needs at version 0.2.0"
+        );
+        assert_eq!(
+            PoolError::UnexpectedCancelled(7).to_string(),
+            "worker cancelled request 7, which was not cancelled"
         );
         assert_eq!(
             PoolError::Boot(BootError::OtherBuild {

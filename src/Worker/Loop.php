@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Ocean\Worker;
 
 use Ocean\Result;
+use Ocean\Worker\Frame\CancelFrame;
 use Ocean\Worker\Frame\Codec;
 use Ocean\Worker\Frame\FrameError;
 use Ocean\Worker\Frame\FrameStream;
@@ -17,6 +18,11 @@ use Ocean\Worker\Frame\StopFrame;
  * frame, then answers one request at a time until the runtime sends the
  * stop frame or closes its input.
  *
+ * A cancel frame is ignored. With one request at a time, the worker reads
+ * the next frame only after it answered the last request, so a cancel
+ * always names a request whose response is already on its way, which
+ * frees it on the runtime's side (protocol version 3).
+ *
  * An application failure costs one request, not the worker: an exception
  * from the handler, or a response that cannot be encoded, is logged and
  * answered with 500. A broken channel to the runtime ends the loop with an
@@ -27,23 +33,34 @@ final readonly class Loop
     /**
      * @param resource $log   where application failures are reported; stderr
      *                        in a worker, which the runtime passes on
-     * @param string   $build the id of the artifact build this worker loaded,
-     *                        announced in the ready frame
+     * @param string   $build     the id of the artifact build this worker
+     *                            loaded, announced in the ready frame
+     * @param string   $extension the version of the ocean extension this
+     *                            worker runs on, announced in the ready frame
      */
     public function __construct(
         private FrameStream $input,
         private FrameStream $output,
         private mixed $log,
         private string $build,
+        private string $extension,
     ) {}
 
     /**
      * The loop on the worker's stdin, stdout and stderr, as the runtime
-     * starts it, for the artifact build $build.
+     * starts it, for the artifact build $build. It announces the ocean
+     * extension that is loaded, or an empty version without one, which the
+     * runtime refuses.
      */
     public static function onStdio(string $build): self
     {
-        return new self(new FrameStream(\STDIN), new FrameStream(\STDOUT), \STDERR, $build);
+        return new self(
+            new FrameStream(\STDIN),
+            new FrameStream(\STDOUT),
+            \STDERR,
+            $build,
+            (string) phpversion(Extension::NAME),
+        );
     }
 
     /**
@@ -55,7 +72,7 @@ final readonly class Loop
     public function run(RequestHandler $handler): Result
     {
         return $this->output
-            ->write(Codec::readyFrame($this->build))
+            ->write(Codec::readyFrame($this->build, $this->extension))
             ->andThen(fn (): Result => $this->serve($handler));
     }
 
@@ -71,12 +88,15 @@ final readonly class Loop
                     ? Result::ok(null)
                     : Codec::decodeRuntimeMessage($payload))
                 ->match(
-                    ok: static fn (RequestFrame|StopFrame|null $message): RequestFrame|StopFrame|null => $message,
+                    ok: static fn (RequestFrame|StopFrame|CancelFrame|null $message): RequestFrame|StopFrame|CancelFrame|null => $message,
                     err: static fn (FrameError $error): FrameError => $error,
                 );
 
             if ($message instanceof FrameError) {
                 return Result::err($message);
+            }
+            if ($message instanceof CancelFrame) {
+                continue;
             }
             if (!$message instanceof RequestFrame) {
                 // The stop frame, or the runtime closed the input.

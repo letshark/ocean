@@ -6,8 +6,10 @@ declare(strict_types=1);
 // The first argument picks a behaviour:
 //   normal        answers requests until a stop frame or the end of stdin
 //   ignore-stop   like normal, but hangs on a stop frame instead of exiting
-//   version-1     sends the ready frame of protocol version 1
+//   version-2     sends the ready frame of protocol version 2
 //   other-build   announces the build "other"
+//   other-extension
+//                 announces the ocean extension "0.0.0-other"
 //   wrong-id      answers with the request id plus one
 //   never-ready   never sends its ready frame
 //   exit-at-boot  exits with 3 before its ready frame
@@ -17,7 +19,8 @@ declare(strict_types=1);
 //                 while the file the second argument names exists, like
 //                 normal otherwise
 // It announces the build in $build, which the artifact's worker script sets,
-// or "test" when it runs on its own (tests/pool.rs).
+// or "test" when it runs on its own (tests/pool.rs), and the ocean extension
+// that is loaded. A cancel frame is ignored, as Ocean\Worker\Loop does.
 // Routes: /hello, /echo (method header, body unchanged), /pid, /crash (the
 // worker kills itself after reading the request), /sleep?ms=N, /grow?mb=N
 // (keeps N MiB allocated, to cross a memory limit), /raw?status=N (answers
@@ -28,6 +31,7 @@ declare(strict_types=1);
 
 require \dirname(__DIR__, 4) . '/vendor/autoload.php';
 
+use Ocean\Worker\Frame\CancelFrame;
 use Ocean\Worker\Frame\Codec;
 use Ocean\Worker\Frame\FrameError;
 use Ocean\Worker\Frame\FrameStream;
@@ -57,10 +61,13 @@ $fail = static function (FrameError $error): never {
     exit(1);
 };
 
+$extension = (string) phpversion('ocean');
 $ready = match ($mode) {
-    'version-1' => pack('NCn', 3, 3, 1),
-    'other-build' => Codec::readyFrame('other'),
-    default => Codec::readyFrame($build ?? 'test'),
+    // Version 2's ready frame: the version and the build id, nothing more.
+    'version-2' => pack('NCnN', 9, 3, 2, 2) . 'b1',
+    'other-build' => Codec::readyFrame('other', $extension),
+    'other-extension' => Codec::readyFrame($build ?? 'test', '0.0.0-other'),
+    default => Codec::readyFrame($build ?? 'test', $extension),
 };
 $output->write($ready)->match(ok: static fn (): null => null, err: $fail);
 $answerTo = static fn (RequestFrame $request): int => $mode === 'wrong-id' ? $request->id + 1 : $request->id;
@@ -72,9 +79,12 @@ while (true) {
     }
 
     $message = Codec::decodeRuntimeMessage($payload)->match(
-        ok: static fn (RequestFrame|StopFrame $message): RequestFrame|StopFrame => $message,
+        ok: static fn (RequestFrame|StopFrame|CancelFrame $message): RequestFrame|StopFrame|CancelFrame => $message,
         err: $fail,
     );
+    if ($message instanceof CancelFrame) {
+        continue;
+    }
     if ($message instanceof StopFrame) {
         if ($mode === 'ignore-stop') {
             sleep(600);

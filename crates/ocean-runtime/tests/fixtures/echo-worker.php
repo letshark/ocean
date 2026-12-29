@@ -3,14 +3,17 @@
 declare(strict_types=1);
 
 // A worker for crates/ocean-runtime/tests/php_frames.rs: sends the ready
-// frame for build "echo", then answers every request with its headers, then
-// its method, target, route and parameters as headers, and its body as the
-// body, until a stop frame or the end of stdin. A parameter is echoed as
-// "int:<value>" or "string:<value>", so its PHP type shows. Any frame error
-// ends it with exit code 1 and the error's name on stderr.
+// frame for build "echo" and the ocean extension that is loaded, then
+// answers every request with its headers, then its method, target, route
+// and parameters as headers, and its body as the body, until a stop frame
+// or the end of stdin. A parameter is echoed as "int:<value>" or
+// "string:<value>", so its PHP type shows. A cancel is answered with
+// cancelled for the same id. Any frame error ends it with exit code 1 and
+// the error's name on stderr.
 
 require \dirname(__DIR__, 4) . '/vendor/autoload.php';
 
+use Ocean\Worker\Frame\CancelFrame;
 use Ocean\Worker\Frame\Codec;
 use Ocean\Worker\Frame\FrameError;
 use Ocean\Worker\Frame\FrameStream;
@@ -25,7 +28,7 @@ $fail = static function (FrameError $error): never {
     exit(1);
 };
 
-$output->write(Codec::readyFrame('echo'))->match(ok: static fn (): null => null, err: $fail);
+$output->write(Codec::readyFrame('echo', (string) phpversion('ocean')))->match(ok: static fn (): null => null, err: $fail);
 
 while (true) {
     $payload = $input->read()->match(ok: static fn (?string $payload): ?string => $payload, err: $fail);
@@ -34,11 +37,16 @@ while (true) {
     }
 
     $message = Codec::decodeRuntimeMessage($payload)->match(
-        ok: static fn (RequestFrame|StopFrame $message): RequestFrame|StopFrame => $message,
+        ok: static fn (RequestFrame|StopFrame|CancelFrame $message): RequestFrame|StopFrame|CancelFrame => $message,
         err: $fail,
     );
     if ($message instanceof StopFrame) {
         exit(0);
+    }
+    if ($message instanceof CancelFrame) {
+        $output->write(Codec::cancelledFrame($message->id))->match(ok: static fn (): null => null, err: $fail);
+
+        continue;
     }
 
     $params = array_map(

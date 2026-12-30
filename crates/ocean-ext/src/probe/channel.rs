@@ -1,13 +1,15 @@
 //! Socket pairs for the channel's tests: one end is the worker's, which
 //! the test opens a channel on, the other the runtime's, which the test
 //! reads and writes through `php://fd/N`. And a pipe, which the channel
-//! refuses.
+//! refuses. One direction of the runtime's end can be shut down: writing,
+//! as the runtime does when it stops a worker, or reading.
 //!
 //! The probe owns the descriptors until the test closes them with
 //! `ocean_probe_close()`: PHP has no function that closes a descriptor by
 //! number, and both `channel()` and `php://fd/N` work on duplicates.
 
 use std::io;
+use std::net::Shutdown;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::{Mutex, PoisonError};
@@ -23,6 +25,7 @@ pub fn register(module: ModuleBuilder) -> ModuleBuilder {
         .function(wrap_function!(socket_pair))
         .function(wrap_function!(pipe))
         .function(wrap_function!(close))
+        .function(wrap_function!(shutdown))
 }
 
 /// Returns the two descriptors of a new Unix stream socket pair.
@@ -70,4 +73,32 @@ pub fn close(fd: i64) -> bool {
     let before = open.len();
     open.retain(|owned| i64::from(owned.as_raw_fd()) != fd);
     open.len() != before
+}
+
+/// Shuts down one direction of a descriptor `socket_pair()` returned:
+/// `"write"`, and its peer reads the end of its input but can still write
+/// back; `"read"`, and its peer's writes fail while its reads still wait.
+/// Returns whether the descriptor was open.
+///
+/// # Errors
+///
+/// If the direction is neither, or the descriptor cannot be duplicated or
+/// shut down.
+#[php_function]
+#[php(name = "ocean_probe_shutdown")]
+pub fn shutdown(fd: i64, direction: &str) -> Result<bool, String> {
+    let how = match direction {
+        "read" => Shutdown::Read,
+        "write" => Shutdown::Write,
+        other => return Err(format!("no direction {other:?}: \"read\" or \"write\"")),
+    };
+    let open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(owned) = open.iter().find(|owned| i64::from(owned.as_raw_fd()) == fd) else {
+        return Ok(false);
+    };
+    // shutdown(2) acts on the socket, not on the descriptor: shutting down
+    // a duplicate shuts down every descriptor of it.
+    let stream = UnixStream::from(owned.try_clone().map_err(|e| format!("dup: {e}"))?);
+    stream.shutdown(how).map_err(|e| format!("shutdown: {e}"))?;
+    Ok(true)
 }

@@ -25,6 +25,8 @@ enum FrameError
     case InvalidStatus;
     /** The stream ended inside a frame. */
     case StreamEnded;
+    /** Reading the runtime's end of the channel failed. */
+    case ReadFailed;
     /** The runtime's end of the channel no longer accepts bytes. */
     case WriteFailed;
 }

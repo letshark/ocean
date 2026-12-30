@@ -7,8 +7,10 @@ namespace Ocean\Worker\Frame;
 use Ocean\Result;
 
 /**
- * Reads and writes whole frames on the worker's end of the channel (its
- * stdin and stdout, both one socket in production; ADR-0015).
+ * Reads and writes whole frames on a blocking stream, one at a time
+ * (ADR-0015). The worker loop reads and writes through FrameChannel
+ * instead, the extension's operations; this form serves workers that
+ * answer one frame at a time, as the runtime's test workers do.
  */
 final readonly class FrameStream
 {

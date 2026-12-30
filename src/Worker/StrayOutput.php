@@ -15,8 +15,8 @@ final class StrayOutput
     /**
      * Sends everything the application prints, and every error PHP
      * displays, to stderr, where the runtime passes it on to its log. Call
-     * once at boot, before Loop::run(). Frames are written to the STDOUT
-     * stream directly, which bypasses output buffering.
+     * once at boot, before Loop::run(). Frames go to descriptor 1 through
+     * the ocean extension's channel, which bypasses PHP's output.
      */
     public static function toStderr(): void
     {

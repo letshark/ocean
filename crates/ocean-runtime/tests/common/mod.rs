@@ -152,6 +152,7 @@ pub fn fixture_routes(fixture: &str) -> &'static [(&'static str, &'static str)] 
             ("GET", "/quit"),
             ("GET", "/orders/{id:int}"),
         ],
+        "async-worker.php" => &[("GET", "/pid"), ("GET", "/sleep"), ("GET", "/crash")],
         "app-worker.php" => &[
             ("GET", "/hello"),
             ("GET", "/pid"),

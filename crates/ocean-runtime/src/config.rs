@@ -8,13 +8,14 @@ use std::thread;
 use std::time::Duration;
 
 use crate::health;
-use crate::ipc::pool::DEFAULT_REQUEST_TIMEOUT;
+use crate::ipc::pool::{DEFAULT_CONCURRENCY, DEFAULT_REQUEST_TIMEOUT};
 use crate::log;
 
 /// The usage lines printed with every argument error.
 pub const USAGE: &str = "usage: ocean-runtime --artifact=DIR [--listen=ADDR] [--threads=N] \
      [--drain-timeout=SECONDS] [--log-format=json|text] [--tls-cert=PEM --tls-key=PEM] \
-     [--php=PATH] [--workers=N] [--request-timeout=SECONDS] [--max-worker-rss=MIB]\n       \
+     [--php=PATH] [--workers=N] [--worker-concurrency=N] [--request-timeout=SECONDS] \
+     [--max-worker-rss=MIB]\n       \
      ocean-runtime health [--address=ADDR] [--path=PATH]\n       \
      ocean-runtime --version";
 
@@ -76,7 +77,10 @@ pub struct WorkerConfig {
     pub php: PathBuf,
     /// Worker processes; the number of available CPUs by default.
     pub count: NonZeroUsize,
-    /// Longest one request may take in a worker before it is killed.
+    /// Requests in flight on one worker at most; 100 by default.
+    pub concurrency: NonZeroUsize,
+    /// Longest one request may wait for a worker, and then for its answer,
+    /// before it is answered 504 and cancelled in the worker.
     pub request_timeout: Duration,
     /// Resident memory in bytes a worker may reach before it is replaced.
     pub max_rss: Option<u64>,
@@ -114,6 +118,7 @@ impl Command {
             workers: WorkerConfig {
                 php: PathBuf::from(DEFAULT_PHP),
                 count: cpus,
+                concurrency: DEFAULT_CONCURRENCY,
                 request_timeout: DEFAULT_REQUEST_TIMEOUT,
                 max_rss: None,
             },
@@ -138,6 +143,7 @@ impl Command {
                 "--tls-key" => tls_key = Some(PathBuf::from(non_empty(name, value)?)),
                 "--php" => workers.php = PathBuf::from(non_empty(name, value)?),
                 "--workers" => workers.count = at_least_one(name, value)?,
+                "--worker-concurrency" => workers.concurrency = at_least_one(name, value)?,
                 "--request-timeout" => {
                     workers.request_timeout = Duration::from_secs(positive(name, value)?.get());
                 }
@@ -244,6 +250,7 @@ mod tests {
         assert_eq!(config.tls, None);
         assert_eq!(config.workers.php, PathBuf::from("php"));
         assert_eq!(config.workers.count, config.threads);
+        assert_eq!(config.workers.concurrency.get(), 100);
         assert_eq!(config.workers.request_timeout, Duration::from_secs(30));
         assert_eq!(config.workers.max_rss, None);
     }
@@ -260,6 +267,7 @@ mod tests {
             "--tls-key=/etc/ocean/key.pem",
             "--php=/usr/local/bin/php",
             "--workers=2",
+            "--worker-concurrency=7",
             "--request-timeout=5",
             "--max-worker-rss=256",
         ]);
@@ -280,6 +288,7 @@ mod tests {
             WorkerConfig {
                 php: PathBuf::from("/usr/local/bin/php"),
                 count: NonZeroUsize::new(2).unwrap(),
+                concurrency: NonZeroUsize::new(7).unwrap(),
                 request_timeout: Duration::from_secs(5),
                 max_rss: Some(256 * 1024 * 1024),
             }
@@ -319,6 +328,10 @@ mod tests {
                 "--log-format \"yaml\": expected json or text",
             ),
             (&["--workers=0"], "--workers \"0\": must be at least 1"),
+            (
+                &["--worker-concurrency=0"],
+                "--worker-concurrency \"0\": must be at least 1",
+            ),
             (&["--request-timeout=0"], "--request-timeout"),
             (&["--max-worker-rss=0"], "--max-worker-rss"),
             (&["--php="], "--php: empty"),

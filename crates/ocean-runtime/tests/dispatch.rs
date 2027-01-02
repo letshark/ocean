@@ -1,8 +1,10 @@
 //! The binary with real PHP workers (`tests/fixtures/test-worker.php`):
 //! requests reach PHP and come back, worker failures become 502 and 504,
-//! large bodies 413, a worker that quits is logged and replaced, and a
-//! shutdown drains requests before it stops the workers. Needs `php` on
-//! the PATH and the Composer autoloader at the repository root.
+//! large bodies 413, a worker that quits is logged and replaced, a client
+//! that goes away frees its place in the worker
+//! (`tests/fixtures/async-worker.php`), and a shutdown drains requests
+//! before it stops the workers. Needs `php` on the PATH and the Composer
+//! autoloader at the repository root.
 
 mod common;
 
@@ -100,15 +102,19 @@ async fn worker_failures_become_502_and_504() {
     assert_eq!(get(&mut stream, "/raw?status=99").await.status, 502);
     assert_eq!(get(&mut stream, "/hello").await.status, 200);
 
-    // The worker takes longer than the request timeout.
+    // The worker takes longer than the request timeout: the client gets
+    // 504 at once, and the request is cancelled in the worker. This worker
+    // ignores the cancel, but its response, within the grace period, frees
+    // the slot: the worker is kept and answers the next request.
+    let kept = get(&mut stream, "/pid").await.text();
     let started = Instant::now();
-    assert_eq!(get(&mut stream, "/sleep?ms=5000").await.status, 504);
+    assert_eq!(get(&mut stream, "/sleep?ms=1500").await.status, 504);
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < Duration::from_millis(1400),
         "{:?}",
         started.elapsed()
     );
-    assert_eq!(get(&mut stream, "/hello").await.status, 200);
+    assert_eq!(get(&mut stream, "/pid").await.text(), kept);
 
     runtime.signal("TERM");
     let (success, log) = runtime.wait().await;
@@ -123,7 +129,7 @@ async fn worker_failures_become_502_and_504() {
     let timed_out = find(&log, "the worker timed out, answering 504");
     assert_eq!(timed_out.len(), 1, "{log}");
     assert_eq!(timed_out[0]["method"], "GET", "{log}");
-    assert_eq!(timed_out[0]["uri"], "/sleep?ms=5000", "{log}");
+    assert_eq!(timed_out[0]["uri"], "/sleep?ms=1500", "{log}");
 
     // What the worker wrote to stderr carries its pid, and so does its end.
     let said = find(&log, "test worker: frame error InvalidStatus");
@@ -138,14 +144,13 @@ async fn worker_failures_become_502_and_504() {
         .into_iter()
         .filter(|event| event["message"] == "worker ended" || event["message"] == "worker killed")
         .collect();
-    assert_eq!(gone.len(), 3, "/crash, /raw?status=99 and /sleep:\n{log}");
+    assert_eq!(gone.len(), 2, "/crash and /raw?status=99:\n{log}");
     assert_eq!(gone[1]["worker"], pid, "{log}");
-    assert_eq!(gone[2]["message"], "worker killed", "/sleep:\n{log}");
 
     // Each replacement was announced when it started, so every pid in the
     // log can be traced to its start.
     let replaced = find(&log, "worker replaced");
-    assert_eq!(replaced.len(), 3, "{log}");
+    assert_eq!(replaced.len(), 2, "{log}");
     let started: Vec<_> = find(&log, "worker started")
         .iter()
         .map(|event| event["worker"].clone())
@@ -216,6 +221,42 @@ async fn a_shutdown_finishes_requests_then_stops_the_workers() {
     assert!(success, "{log}");
     assert!(logged(&log, "stopped"), "{log}");
     assert!(!alive(pid), "worker {pid} survived the runtime");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_goes_away_frees_its_place_in_the_worker() {
+    // One worker on the PHP loop, which takes one request at a time: the
+    // next request gets its place only once the first has been cancelled.
+    let runtime = Runtime::start(
+        "async-worker.php",
+        &[
+            "--threads=2",
+            "--workers=1",
+            "--worker-concurrency=1",
+            "--request-timeout=10",
+        ],
+    )
+    .await;
+    let mut gone = runtime.connect().await;
+    gone.write_all(b"GET /sleep?ms=5000 HTTP/1.1\r\nhost: localhost\r\n\r\n")
+        .await
+        .expect("the request is sent");
+    // Long enough for the request to reach the worker.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(gone);
+
+    let started = Instant::now();
+    let mut stream = runtime.connect().await;
+    assert_eq!(get(&mut stream, "/pid").await.status, 200);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the next request waited {:?} for the place",
+        started.elapsed()
+    );
+
+    runtime.signal("TERM");
+    let (success, log) = runtime.wait().await;
+    assert!(success, "{log}");
 }
 
 /// Reads the runtime's log until an event with this message, within 10 s,

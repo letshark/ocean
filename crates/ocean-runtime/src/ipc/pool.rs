@@ -1,40 +1,55 @@
-//! A fixed pool of PHP worker processes; each handles one request at a time
-//! (ADR-0015).
+//! A fixed pool of PHP worker processes, each serving up to
+//! [`PoolOptions::concurrency`] requests at once (ADR-0015 point 7).
 //!
 //! Every worker talks to the runtime over one Unix socket pair, which is its
 //! stdin and its stdout. It joins the pool only after its ready frame, with
-//! the runtime's protocol version, so a worker that cannot boot never
-//! receives requests.
+//! the runtime's protocol version, extension and build, so a worker that
+//! cannot boot never receives requests.
 //!
-//! Idle workers wait in a list; a semaphore holds one permit per entry, so a
-//! request waits asynchronously until one is free.
+//! A request goes to the live worker with the fewest requests in flight,
+//! below the limit; when every worker is at it, the request waits for a
+//! slot. Each worker has a writer task, which writes frames whole and in
+//! order, and a reader task, which hands each answer to the request it
+//! names: responses come in the order the worker finishes them.
+//!
+//! A request whose caller goes away (the client disconnected), or that
+//! runs past the request timeout, is cancelled: the worker is sent
+//! `cancel`, and the request keeps its slot until the worker answers it,
+//! with the response or with `cancelled`. A worker that answers neither
+//! within [`PoolOptions::cancel_grace`] is killed and replaced, and the
+//! requests still in flight on it fail.
+//!
+//! An answer for a request that is not in flight on the worker, a second
+//! ready frame, or a frame that does not decode breaks the protocol: the
+//! worker is killed and replaced, and every request in flight on it fails.
 //!
 //! Every worker has a watcher task that owns its process. When the process
-//! ends, for any reason, the watcher drops the worker from the idle list and
-//! starts exactly one replacement, unless the pool is shutting down.
+//! ends, for any reason, the requests still in flight on it fail, it leaves
+//! the pool, and the watcher starts exactly one replacement, unless the
+//! pool is shutting down.
 //!
-//! A request is retried on another worker only when it provably never
-//! reached PHP: the write failed, or the worker ended with part of it still
-//! unread, which the kernel reports as a connection reset on the socket
-//! (Linux). A worker that dies after reading a request fails that request,
-//! because it may already have had effects. On macOS, which reports such a
-//! socket as a plain end of stream, an unread request fails instead of being
-//! retried; macOS is a development platform only (ADR-0017).
+//! A request is retried on another worker only when writing its frame
+//! failed. Once the frame is written, PHP may have read it and acted on it,
+//! so a worker that dies then fails the request.
 //!
-//! An exchange with a worker always runs to completion, even when the caller
-//! stops waiting (a client disconnects): a worker left with half a frame
-//! written or its answer unread could not be reused.
+//! A worker whose socket breaks while its process runs on is killed and
+//! replaced: one that a write to fails, or one that closed its output and
+//! has not exited shortly after. It could no longer take requests, nor be
+//! sent `cancel` or the stop frame.
 //!
 //! A worker's stderr is read line by line and logged as events with target
 //! `php` and the worker's pid, so PHP's messages carry the process they came
 //! from and stay in the runtime's log format.
 //!
+//! A worker is retired, for a reload or for its memory, by taking no new
+//! request: once it has none in flight, it is sent the stop frame, and its
+//! watcher starts the replacement.
+//!
 //! A reload ([`Pool::reload`]) replaces every worker with a fresh one, which
 //! loads the application's PHP anew. It starts one worker beside the
-//! others first: the workers started before it are stopped only once it is
-//! ready, each when it is idle, never during a request, and their watchers
-//! start the replacements. If it does not boot, nothing is stopped: the
-//! workers keep serving the code they loaded.
+//! others first: the workers started before it are retired only once it is
+//! ready. If it does not boot, nothing is retired: the workers keep serving
+//! the code they loaded.
 //!
 //! The pool keeps its size by counting its ready workers: a replacement is
 //! started, and retried, only while the pool has fewer, so the reload's
@@ -43,17 +58,16 @@
 //! started before the reload (they were all replaced meanwhile), is
 //! stopped.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 use std::{error, fmt, io};
 
@@ -62,7 +76,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::process::{Child, ChildStderr, Command};
 use tokio::runtime::Handle;
-use tokio::sync::{Notify, Semaphore, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{error, info, warn};
 
@@ -74,6 +88,12 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default for [`PoolOptions::boot_timeout`].
 pub const DEFAULT_BOOT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Default for [`PoolOptions::concurrency`] (the plan's decision 4).
+pub const DEFAULT_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(100).expect("100 is not zero");
+
+/// Default for [`PoolOptions::cancel_grace`] (ADR-0015 point 7).
+pub const DEFAULT_CANCEL_GRACE: Duration = Duration::from_secs(5);
+
 /// First pause between attempts to replace a worker that cannot be
 /// started; it doubles after each failed attempt, up to
 /// [`MAX_RESPAWN_BACKOFF`], so a broken worker script costs neither a crash
@@ -83,7 +103,7 @@ const RESPAWN_BACKOFF: Duration = Duration::from_millis(500);
 /// Longest pause between attempts to replace a worker.
 const MAX_RESPAWN_BACKOFF: Duration = Duration::from_secs(30);
 
-/// How often a request waiting for a worker checks whether workers still
+/// How often a request waiting for a slot checks whether workers still
 /// boot at all.
 const BOOT_CHECK: Duration = Duration::from_millis(250);
 
@@ -102,7 +122,7 @@ struct Outage {
     logged_at: Option<Instant>,
 }
 
-/// Attempts for a request whose worker was found dead before it read it.
+/// Attempts for a request whose frame could not be written.
 const MAX_ATTEMPTS: usize = 3;
 
 /// Read buffer for a worker's output: most responses arrive in one read.
@@ -121,6 +141,14 @@ const FATAL_PREFIXES: [&str; 2] = ["Fatal error: ", "Parse error: "];
 /// How long a worker's last stderr lines may take to arrive after it ended.
 /// A process it started that keeps stderr open must not hold the pool up.
 const STDERR_GRACE: Duration = Duration::from_millis(500);
+
+/// How long the answers a worker wrote before it ended may take to be
+/// read, for the same reason.
+const ANSWERS_GRACE: Duration = Duration::from_millis(500);
+
+/// How long a worker that closed its output has to exit before it is
+/// killed: one that no longer answers must not keep its place.
+const EXIT_GRACE: Duration = Duration::from_millis(500);
 
 type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -142,16 +170,24 @@ pub struct PoolOptions {
     /// runtime's own, by default. A worker that announces another in its
     /// ready frame is refused (ADR-0015 version 3, ADR-0021).
     pub extension: Bytes,
-    /// Longest a worker may take for one request before it is killed and
-    /// replaced.
+    /// Requests in flight on one worker at most (`--worker-concurrency`).
+    /// The limit is the runtime's alone: the worker takes what it is sent.
+    pub concurrency: NonZeroUsize,
+    /// Longest a request may wait for a slot, and then for its answer. A
+    /// request past it is answered with [`PoolError::Timeout`] and
+    /// cancelled in the worker.
     pub request_timeout: Duration,
+    /// How long a worker has to answer a `cancel`, with the response or
+    /// `cancelled`, before it is killed.
+    pub cancel_grace: Duration,
     /// Longest a new worker may take to send its ready frame.
     pub boot_timeout: Duration,
-    /// Resident memory a worker may reach. A worker above it after a request
-    /// is stopped and replaced; the request it answered succeeds. Measured
-    /// with RSS, not PHP's `memory_get_usage()`, which misses memory that
-    /// extensions allocate outside PHP's allocator. Linux only:
-    /// elsewhere the limit is not checked.
+    /// Resident memory a worker may reach. A worker above it after a
+    /// response takes no new request, and is stopped and replaced once it
+    /// has none in flight; the requests it answers succeed. Measured with
+    /// RSS, not PHP's `memory_get_usage()`, which misses memory that
+    /// extensions allocate outside PHP's allocator. Linux only: elsewhere
+    /// the limit is not checked.
     pub max_rss: Option<u64>,
 }
 
@@ -162,7 +198,9 @@ impl PoolOptions {
             size,
             build,
             extension: Bytes::from_static(env!("CARGO_PKG_VERSION").as_bytes()),
+            concurrency: DEFAULT_CONCURRENCY,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            cancel_grace: DEFAULT_CANCEL_GRACE,
             boot_timeout: DEFAULT_BOOT_TIMEOUT,
             max_rss: None,
         }
@@ -172,8 +210,8 @@ impl PoolOptions {
 /// What to do about [`BootError::OtherExtension`], for the log.
 pub const EXTENSION_HINT: &str = "the PHP that runs the workers loads another ocean extension than this runtime's version: install the ocean extension of this runtime's version";
 
-/// Default for the stop timeout of [`Pool::shutdown`] and of workers stopped
-/// for their memory: how long a worker gets to exit after the stop frame.
+/// Default for the stop timeout of [`Pool::shutdown`] and of retired
+/// workers: how long a worker gets to exit after the stop frame.
 pub const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The resident memory of process `pid` in bytes, from `/proc` (Linux), or
@@ -300,29 +338,58 @@ impl fmt::Display for BootError {
     }
 }
 
+/// How a ready worker broke the protocol (ADR-0015 point 7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProtocolError {
+    /// A frame from the worker does not decode.
+    Frame(FrameError),
+    /// It sent a second ready frame.
+    UnexpectedReady,
+    /// It answered a request that is not in flight on it.
+    UnknownResponse(u64),
+    /// It sent `cancelled` for a request that is not in flight on it, or
+    /// was not cancelled.
+    UnexpectedCancelled(u64),
+}
+
+impl fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Frame(error) => write!(f, "its frame is invalid: {error}"),
+            Self::UnexpectedReady => f.write_str("it sent a ready frame instead of an answer"),
+            Self::UnknownResponse(id) => {
+                write!(f, "it answered request {id}, which is not in flight on it")
+            }
+            Self::UnexpectedCancelled(id) => {
+                write!(f, "it cancelled request {id}, which was not cancelled")
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum PoolError {
     /// A worker process could not be started.
     Spawn(io::Error),
     /// A worker started but did not join the pool.
     Boot(BootError),
-    /// Reading from or writing to the worker failed.
+    /// Writing the request to a worker failed, on every attempt.
     Io(io::Error),
-    /// The worker closed its output instead of answering.
+    /// The worker ended, or closed its output, before it answered.
     WorkerExited,
-    /// The request does not fit a frame, or the worker's answer does not
-    /// decode.
+    /// The request does not fit a frame.
     Frame(FrameError),
-    /// The worker sent a second ready frame instead of an answer.
-    UnexpectedReady,
-    /// The worker sent `cancelled` for a request. The pool sends no
-    /// `cancel` yet, so no `cancelled` is expected.
-    UnexpectedCancelled(u64),
-    /// The worker answered another request than the one it was sent.
-    OtherRequest { expected: u64, found: u64 },
-    /// The worker did not answer within the request timeout.
+    /// The worker broke the protocol, this request's or another's: it was
+    /// killed, and every request in flight on it failed.
+    Protocol(ProtocolError),
+    /// The worker was killed because it answered a `cancel` for another
+    /// request neither with the response nor with `cancelled` within the
+    /// grace period.
+    CancelNotAnswered,
+    /// No answer within the request timeout: the request was cancelled in
+    /// the worker.
     Timeout,
-    /// No worker became free within the request timeout, or none is left
+    /// No slot became free within the request timeout, or no worker is left
     /// and replacements fail to boot.
     NoWorker,
     /// The pool is shutting down.
@@ -337,12 +404,9 @@ impl fmt::Display for PoolError {
             Self::Io(error) => write!(f, "worker I/O failed: {error}"),
             Self::WorkerExited => f.write_str("worker exited without answering"),
             Self::Frame(error) => write!(f, "invalid frame: {error}"),
-            Self::UnexpectedReady => f.write_str("worker sent a ready frame instead of an answer"),
-            Self::UnexpectedCancelled(id) => {
-                write!(f, "worker cancelled request {id}, which was not cancelled")
-            }
-            Self::OtherRequest { expected, found } => {
-                write!(f, "worker answered request {found} instead of {expected}")
+            Self::Protocol(error) => write!(f, "worker broke the protocol: {error}"),
+            Self::CancelNotAnswered => {
+                f.write_str("worker was killed: it did not answer a cancel within the grace period")
             }
             Self::Timeout => f.write_str("worker did not answer within the request timeout"),
             Self::NoWorker => f.write_str("no PHP worker is ready"),
@@ -353,26 +417,73 @@ impl fmt::Display for PoolError {
 
 impl error::Error for PoolError {}
 
+/// What the writer task writes.
+enum Outgoing {
+    /// A whole frame; `written` learns whether writing it succeeded.
+    Frame {
+        bytes: Bytes,
+        written: Option<oneshot::Sender<io::Result<()>>>,
+    },
+    /// Shut the socket down for writing: the worker reads end of stream.
+    Close,
+}
+
+/// The answer a request waits for.
+type Answer = Result<Response, PoolError>;
+
+/// A request in flight on a worker.
+enum Slot {
+    /// Its caller waits for the answer.
+    Waiting(oneshot::Sender<Answer>),
+    /// It was cancelled: nobody waits for it, and the worker has the grace
+    /// period to answer it.
+    Cancelled,
+}
+
+/// Why a worker takes no new request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Closing {
+    /// Retired for a reload: stopped once it has no request in flight.
+    Reload,
+    /// Retired for its memory: stopped once it has no request in flight.
+    Memory,
+    /// Being stopped now: the pool shuts down, or does not need it.
+    Stopping,
+    /// Its socket broke, or it ended or was killed.
+    Failed,
+}
+
+/// A worker's requests in flight, and whether it takes more.
+#[derive(Default)]
+struct Slots {
+    in_flight: HashMap<u64, Slot>,
+    /// Why it takes no new request; `None` while it does.
+    closing: Option<Closing>,
+}
+
 struct Worker {
     pid: u32,
     /// The pool's generation when it was started: one below the pool's
     /// once a reload asked for fresh workers.
     generation: u64,
-    /// Dropping it shuts the socket down for writing: the worker reads end
-    /// of stream.
-    input: OwnedWriteHalf,
-    output: BufReader<OwnedReadHalf>,
     /// Shared with the watcher.
     state: Arc<WorkerState>,
-    /// Completes when the watcher has seen the process end.
-    exited: oneshot::Receiver<()>,
-    /// Dropping it makes the watcher kill the process.
-    kill: oneshot::Sender<()>,
+    /// To the writer task, which owns the socket's write half.
+    frames: mpsc::UnboundedSender<Outgoing>,
+    slots: Mutex<Slots>,
+    /// Set once the pool starts stopping it, so it is stopped once.
+    stopping: AtomicBool,
+    /// Taken to make the watcher kill the process.
+    kill: Mutex<Option<oneshot::Sender<()>>>,
+    /// Completes when the watcher has seen the process end; taken by
+    /// [`Worker::stop`].
+    exited: Mutex<Option<oneshot::Receiver<()>>>,
 }
 
 impl Worker {
-    /// Starts a worker on a new socket pair and waits for its ready frame.
-    async fn spawn(pool: &Arc<Pool>) -> Result<Self, PoolError> {
+    /// Starts a worker on a new socket pair and waits for its ready frame;
+    /// then starts its watcher, writer and reader tasks.
+    async fn spawn(pool: &Arc<Pool>) -> Result<Arc<Self>, PoolError> {
         // Both ends are close-on-exec, so no other worker inherits them.
         // Read before the process starts: a reload after this point finds
         // the worker out of date, since it may have loaded the old code.
@@ -457,87 +568,299 @@ impl Worker {
         }
         info!(worker = pid, "worker started");
 
-        let state = Arc::new(WorkerState::default());
+        let (frames, outgoing) = mpsc::unbounded_channel();
         let (kill, killed) = oneshot::channel();
         let (exit_sender, exited) = oneshot::channel();
-        pool.lock_staff().admit(generation);
-        tokio::spawn(watch(
-            Arc::downgrade(pool),
-            child,
+        let worker = Arc::new(Self {
             pid,
             generation,
-            stderr,
-            Arc::clone(&state),
+            state: Arc::new(WorkerState::default()),
+            frames,
+            slots: Mutex::new(Slots::default()),
+            stopping: AtomicBool::new(false),
+            kill: Mutex::new(Some(kill)),
+            exited: Mutex::new(Some(exited)),
+        });
+        pool.lock_staff().admit(generation);
+        tokio::spawn(write_frames(input, outgoing));
+        let answers = tokio::spawn(read_answers(
+            Arc::downgrade(pool),
+            Arc::clone(&worker),
+            output,
+        ));
+        tokio::spawn(watch(
+            Arc::downgrade(pool),
+            Arc::clone(&worker),
+            child,
+            Ended { answers, stderr },
             killed,
             exit_sender,
         ));
-        Ok(Self {
-            pid,
-            generation,
-            input,
-            output,
-            state,
-            exited,
-            kill,
-        })
+        Ok(worker)
     }
 
     fn is_dead(&self) -> bool {
         self.state.dead.load(Ordering::Acquire)
     }
 
-    async fn send(&mut self, frame_bytes: &[u8]) -> io::Result<()> {
-        frame::write_frame(&mut self.input, frame_bytes).await
+    fn lock_slots(&self) -> MutexGuard<'_, Slots> {
+        self.slots.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The worker's answer to request `id`.
-    async fn receive(&mut self, id: u64) -> Result<Response, PoolError> {
-        let payload = frame::read_frame(&mut self.output)
-            .await
-            .map_err(PoolError::Io)?
-            .ok_or(PoolError::WorkerExited)?;
-        match WorkerMessage::decode(payload).map_err(PoolError::Frame)? {
-            WorkerMessage::Response(response) if response.id == id => Ok(response),
-            WorkerMessage::Response(response) => Err(PoolError::OtherRequest {
-                expected: id,
-                found: response.id,
-            }),
-            WorkerMessage::Ready { .. } => Err(PoolError::UnexpectedReady),
-            WorkerMessage::Cancelled { id } => Err(PoolError::UnexpectedCancelled(id)),
+    /// Its requests in flight, if it takes another below `limit`.
+    fn load(&self, limit: usize) -> Option<usize> {
+        if self.is_dead() {
+            return None;
         }
+        let slots = self.lock_slots();
+        (slots.closing.is_none() && slots.in_flight.len() < limit).then_some(slots.in_flight.len())
+    }
+
+    /// Takes a slot for request `id` if the worker takes it, and returns
+    /// where its answer will arrive.
+    fn claim(&self, id: u64, limit: usize) -> Option<oneshot::Receiver<Answer>> {
+        if self.is_dead() {
+            return None;
+        }
+        let mut slots = self.lock_slots();
+        if slots.closing.is_some() || slots.in_flight.len() >= limit {
+            return None;
+        }
+        let (caller, answer) = oneshot::channel();
+        slots.in_flight.insert(id, Slot::Waiting(caller));
+        Some(answer)
+    }
+
+    /// Whether it takes new requests and has none in flight.
+    fn is_idle(&self) -> bool {
+        let slots = self.lock_slots();
+        slots.closing.is_none() && slots.in_flight.is_empty()
+    }
+
+    /// Writes `bytes`, after the frames queued before, and returns once it
+    /// is written. The write completes even if the caller goes away.
+    async fn send(&self, bytes: Bytes) -> io::Result<()> {
+        let (written, outcome) = oneshot::channel();
+        self.frames
+            .send(Outgoing::Frame {
+                bytes,
+                written: Some(written),
+            })
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        outcome
+            .await
+            .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::BrokenPipe)))
+    }
+
+    /// Queues `bytes` without waiting for the write.
+    fn push(&self, bytes: Bytes) {
+        let _ = self.frames.send(Outgoing::Frame {
+            bytes,
+            written: None,
+        });
+    }
+
+    /// Cancels request `id` if its caller still waits: sends `cancel`, and
+    /// kills the worker if neither the response nor `cancelled` comes
+    /// within the grace period.
+    fn cancel(self: &Arc<Self>, pool: &Pool, id: u64) {
+        {
+            let mut slots = self.lock_slots();
+            match slots.in_flight.get_mut(&id) {
+                Some(slot @ Slot::Waiting(_)) => *slot = Slot::Cancelled,
+                _ => return,
+            }
+        }
+        self.push(frame::cancel_frame(id));
+        let grace = pool.options.cancel_grace;
+        let worker = Arc::clone(self);
+        // Outside a runtime nothing can time the grace period; the worker
+        // is then killed with the runtime.
+        if let Ok(runtime) = Handle::try_current() {
+            runtime.spawn(async move {
+                tokio::time::sleep(grace).await;
+                let ignored = matches!(
+                    worker.lock_slots().in_flight.get(&id),
+                    Some(Slot::Cancelled)
+                );
+                if ignored {
+                    error!(
+                        worker = worker.pid,
+                        request = id,
+                        ?grace,
+                        "the worker did not answer a cancel in time; killing it"
+                    );
+                    worker.fail(|| PoolError::CancelNotAnswered);
+                    worker.kill();
+                }
+            });
+        }
+    }
+
+    /// Writing request `id` failed: its slot is freed, and the worker, whose
+    /// socket is broken, takes no more requests. It is killed, so that its
+    /// watcher replaces it: a worker that reads no more could not be sent
+    /// a cancel or the stop frame either.
+    fn write_failed(&self, pool: &Pool, id: u64, error: &io::Error) {
+        {
+            let mut slots = self.lock_slots();
+            slots.in_flight.remove(&id);
+            slots.closing.get_or_insert(Closing::Failed);
+        }
+        if !self.is_dead() {
+            warn!(worker = self.pid, %error, "writing to the worker failed; replacing it");
+        }
+        self.kill();
+        pool.freed.notify_waiters();
+    }
+
+    /// Hands `message` to the request it answers and frees its slot.
+    fn answer(self: &Arc<Self>, pool: &Pool, message: WorkerMessage) -> Result<(), ProtocolError> {
+        let (id, response) = match message {
+            WorkerMessage::Response(response) => (response.id, Some(response)),
+            WorkerMessage::Cancelled { id } => (id, None),
+            WorkerMessage::Ready { .. } => return Err(ProtocolError::UnexpectedReady),
+        };
+        let mut slots = self.lock_slots();
+        let answered = match (slots.in_flight.remove(&id), response) {
+            (Some(Slot::Waiting(caller)), Some(response)) => {
+                // The caller may have gone in the meantime: nothing to do.
+                let _ = caller.send(Ok(response));
+                true
+            }
+            // The response after a cancel, or `cancelled`: either frees
+            // the slot.
+            (Some(Slot::Cancelled), _) => false,
+            (Some(slot @ Slot::Waiting(_)), None) => {
+                // Kept, so the caller learns of the protocol error.
+                slots.in_flight.insert(id, slot);
+                return Err(ProtocolError::UnexpectedCancelled(id));
+            }
+            (None, Some(_)) => return Err(ProtocolError::UnknownResponse(id)),
+            (None, None) => return Err(ProtocolError::UnexpectedCancelled(id)),
+        };
+        let retired = matches!(slots.closing, Some(Closing::Reload | Closing::Memory))
+            && slots.in_flight.is_empty();
+        drop(slots);
+        pool.freed.notify_waiters();
+        if answered {
+            pool.check_memory(self);
+        }
+        if retired {
+            pool.stop_retired(self);
+        }
+        Ok(())
+    }
+
+    /// Fails every request whose caller waits with `error`, frees every
+    /// slot, and takes no more requests.
+    fn fail(&self, error: impl Fn() -> PoolError) {
+        let in_flight = {
+            let mut slots = self.lock_slots();
+            slots.closing = Some(Closing::Failed);
+            std::mem::take(&mut slots.in_flight)
+        };
+        for slot in in_flight.into_values() {
+            if let Slot::Waiting(caller) = slot {
+                let _ = caller.send(Err(error()));
+            }
+        }
+    }
+
+    /// Has the watcher kill the process.
+    fn kill(&self) {
+        drop(
+            self.kill
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
     }
 
     /// Sends the stop frame and closes the worker's input, then waits for
     /// the process; has it killed if it does not exit within `timeout`.
-    /// Returns once the process is gone.
-    async fn stop(self, timeout: Duration) {
-        let Self {
-            mut input,
-            mut exited,
-            kill,
-            state,
-            ..
-        } = self;
-        state.asked_to_stop.store(true, Ordering::Release);
-        // A worker that already died makes the write fail; it is still
+    /// Returns once the process is gone. A worker finishes the requests in
+    /// flight before it exits (ADR-0015 point 7).
+    async fn stop(self: Arc<Self>, timeout: Duration) {
+        let Some(mut exited) = self
+            .exited
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        self.state.asked_to_stop.store(true, Ordering::Release);
+        // A worker that already died leaves these unwritten; it is still
         // waited for below.
-        let _ = tokio::time::timeout(
-            timeout,
-            frame::write_frame(&mut input, &frame::stop_frame()),
-        )
-        .await;
-        drop(input);
+        self.push(frame::stop_frame());
+        let _ = self.frames.send(Outgoing::Close);
         if tokio::time::timeout(timeout, &mut exited).await.is_err() {
-            drop(kill);
+            self.kill();
             let _ = exited.await;
         }
     }
 }
 
-/// Whether a failed read shows that the worker ended with part of the
-/// request still unread, so its handler cannot have run.
-fn left_request_unread(error: &PoolError) -> bool {
-    matches!(error, PoolError::Io(error) if error.kind() == io::ErrorKind::ConnectionReset)
+/// Writes the frames queued for a worker, whole and in order, until the
+/// worker is closed or gone. Dropping the write half at the end shuts the
+/// socket down for writing: the worker reads end of stream.
+async fn write_frames(mut input: OwnedWriteHalf, mut frames: mpsc::UnboundedReceiver<Outgoing>) {
+    while let Some(outgoing) = frames.recv().await {
+        match outgoing {
+            Outgoing::Frame { bytes, written } => {
+                let outcome = frame::write_frame(&mut input, &bytes).await;
+                if let Some(written) = written {
+                    let _ = written.send(outcome);
+                }
+            }
+            Outgoing::Close => return,
+        }
+    }
+}
+
+/// Reads a worker's answers and hands each to its request, until the
+/// worker closes its output or breaks the protocol. Then every request
+/// still in flight on it fails; a worker that broke the protocol is killed
+/// too, as is one still running after it closed its output, and its
+/// watcher replaces it.
+async fn read_answers(pool: Weak<Pool>, worker: Arc<Worker>, mut output: BufReader<OwnedReadHalf>) {
+    let broken = loop {
+        // A read that fails means the worker is gone, as the end of its
+        // output does: its watcher logs how it ended.
+        let Ok(Some(payload)) = frame::read_frame(&mut output).await else {
+            break None;
+        };
+        let answered = WorkerMessage::decode(payload)
+            .map_err(ProtocolError::Frame)
+            .and_then(|message| match pool.upgrade() {
+                Some(pool) => worker.answer(&pool, message),
+                None => Ok(()),
+            });
+        if let Err(error) = answered {
+            break Some(error);
+        }
+    };
+    if let Some(error) = broken {
+        error!(worker = worker.pid, %error, "the worker broke the protocol; replacing it");
+        worker.fail(|| PoolError::Protocol(error.clone()));
+        worker.kill();
+        return;
+    }
+    worker.fail(|| PoolError::WorkerExited);
+    // A worker that closed its output is exiting, or can no longer answer:
+    // one still running a moment later is killed, and its watcher replaces
+    // it. Timed in a task of its own: the watcher waits for this one.
+    tokio::spawn(async move {
+        tokio::time::sleep(EXIT_GRACE).await;
+        if !worker.is_dead() {
+            warn!(
+                worker = worker.pid,
+                "the worker closed its output; killing it"
+            );
+            worker.kill();
+        }
+    });
 }
 
 /// Logs each line of a worker's stderr: as an error when it is one (see
@@ -616,32 +939,37 @@ struct WorkerState {
     counted_out: AtomicBool,
 }
 
-/// Owns a worker process until it ends, then replaces it, unless the pool
-/// has its workers without it.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "what a worker's spawn hands its watcher, each piece once"
-)]
+/// The tasks that read what a worker wrote, which its watcher lets finish
+/// once it ended.
+struct Ended {
+    answers: JoinHandle<()>,
+    stderr: Option<JoinHandle<()>>,
+}
+
+/// Owns a worker process until it ends; then fails the requests still in
+/// flight on it, and replaces it, unless the pool has its workers without
+/// it.
 async fn watch(
     pool: Weak<Pool>,
+    worker: Arc<Worker>,
     mut child: Child,
-    pid: u32,
-    generation: u64,
-    stderr: Option<JoinHandle<()>>,
-    state: Arc<WorkerState>,
+    Ended { answers, stderr }: Ended,
     killed: oneshot::Receiver<()>,
     exited: oneshot::Sender<()>,
 ) {
+    let pid = worker.pid;
+    let state = Arc::clone(&worker.state);
     // How it ended; `None` if it was killed.
     let ended = tokio::select! {
         status = child.wait() => {
             state.dead.store(true, Ordering::Release);
             Some(status)
         }
-        // The Worker was dropped (failed request, timeout, stop timeout).
+        // The pool killed it: a broken protocol, an unanswered cancel, a
+        // stop timeout.
         _ = killed => {
             state.dead.store(true, Ordering::Release);
-            // A worker that failed a request may have ended already.
+            // A worker that broke may have ended already.
             if let Ok(Some(status)) = child.try_wait() {
                 Some(Ok(status))
             } else {
@@ -652,22 +980,27 @@ async fn watch(
         }
     };
     let lost_at = Instant::now();
+    // A worker that answered and then exited has its answer read first:
+    // the exit can be seen before it.
+    let _ = tokio::time::timeout(ANSWERS_GRACE, answers).await;
+    worker.fail(|| PoolError::WorkerExited);
     // Its last stderr lines come before the news that it ended.
     finish_stderr(stderr).await;
     let pool = pool.upgrade();
     if let Some(status) = ended {
-        // Stopped by the runtime: for the memory limit, or because the
-        // pool shuts down.
+        // Stopped by the runtime: retired, or the pool shuts down.
         let stopping = state.asked_to_stop.load(Ordering::Acquire)
-            || pool.as_ref().is_none_or(|pool| pool.available.is_closed());
+            || pool
+                .as_ref()
+                .is_none_or(|pool| pool.closed.load(Ordering::Acquire));
         log_end(pid, status, stopping);
     } else {
         warn!(worker = pid, "worker killed");
     }
 
     if let Some(pool) = pool {
-        let replace = pool.leave(generation, &state);
-        pool.forget_idle(pid);
+        let replace = pool.leave(worker.generation, &state);
+        pool.forget(pid);
         let _ = exited.send(());
         if replace {
             pool.replace(pid, lost_at).await;
@@ -680,8 +1013,14 @@ async fn watch(
 pub struct Pool {
     command: WorkerCommand,
     options: PoolOptions,
-    idle: Mutex<Vec<Worker>>,
-    available: Semaphore,
+    /// The ready workers, those that take requests and those retired but
+    /// not stopped yet.
+    workers: Mutex<Vec<Arc<Worker>>>,
+    /// Notified whenever a slot may have become free: a request answered or
+    /// failed, a worker joined, the pool closed.
+    freed: Notify,
+    /// Set once shutdown started.
+    closed: AtomicBool,
     staff: Mutex<Staff>,
     restarts: Mutex<RestartStats>,
     /// Set while replacements fail to boot; cleared when one succeeds.
@@ -690,12 +1029,29 @@ pub struct Pool {
     /// Raised by each reload: what a worker started now is started under.
     generation: AtomicU64,
     /// The latest generation a worker of which is ready: a worker started
-    /// under a lower one is stopped when idle. Changed only with the idle
-    /// list locked.
+    /// under a lower one is retired. Changed only with the worker list
+    /// locked.
     serving: AtomicU64,
     /// Notified by each reload, so a replacement waiting to retry boots at
     /// once, on the new code.
     reloaded: Notify,
+}
+
+/// A request's slot while its caller waits: dropped before the answer
+/// arrived (the caller went away, or timed out), it cancels the request.
+struct Flight<'a> {
+    pool: &'a Pool,
+    worker: &'a Arc<Worker>,
+    id: u64,
+    open: bool,
+}
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            self.worker.cancel(self.pool, self.id);
+        }
+    }
 }
 
 impl Pool {
@@ -715,8 +1071,9 @@ impl Pool {
         let pool = Arc::new(Self {
             command,
             options,
-            idle: Mutex::new(Vec::with_capacity(size)),
-            available: Semaphore::new(0),
+            workers: Mutex::new(Vec::with_capacity(size)),
+            freed: Notify::new(),
+            closed: AtomicBool::new(false),
             staff: Mutex::new(Staff::default()),
             restarts: Mutex::new(RestartStats::default()),
             boot_failing: AtomicBool::new(false),
@@ -734,7 +1091,7 @@ impl Pool {
         let mut failure = None;
         while let Some(booted) = boots.join_next().await {
             match booted {
-                Ok(Ok(worker)) => pool.put_idle(worker),
+                Ok(Ok(worker)) => pool.join(worker),
                 Ok(Err(error)) => failure = failure.or(Some(error)),
                 Err(error) => failure = failure.or(Some(PoolError::Spawn(io::Error::other(error)))),
             }
@@ -746,46 +1103,65 @@ impl Pool {
         Ok(pool)
     }
 
-    /// Sends `request` to an idle worker and returns its response.
+    /// Sends `request` to the least loaded worker and returns its response.
     ///
-    /// Cancellation safe: if the caller is dropped mid-request (for example
-    /// the client disconnects), the exchange finishes in the background and
-    /// the worker returns to the pool.
+    /// If the caller is dropped before the answer (the client disconnects),
+    /// or the answer does not come within the request timeout, the request
+    /// is cancelled in the worker, which keeps its slot until the worker
+    /// answers it (ADR-0015 point 7).
     ///
     /// # Errors
     ///
     /// [`PoolError::Closed`] once shutdown started, [`PoolError::Frame`] for
-    /// a request too large for a frame; any other variant means the worker
-    /// failed (it is replaced) or every attempt hit a dead one.
+    /// a request too large for a frame, [`PoolError::Timeout`] past the
+    /// request timeout, [`PoolError::NoWorker`] without a slot; any other
+    /// variant means the worker failed (it is replaced), or every attempt
+    /// to write the request failed.
     pub async fn handle(self: &Arc<Self>, request: &Request) -> Result<Response, PoolError> {
         let frame_bytes = request.to_frame().map_err(PoolError::Frame)?;
         let mut attempt = 1;
         loop {
-            let worker = self.take_live().await?;
-            let exchange = exchange(Arc::clone(self), worker, frame_bytes.clone(), request.id);
-            match CompleteOnDrop::new(exchange).await {
-                Attempt::Done(result) => return result,
+            let (worker, answer) = self.take_slot(request.id).await?;
+            let mut flight = Flight {
+                pool: self,
+                worker: &worker,
+                id: request.id,
+                open: true,
+            };
+            if let Err(error) = worker.send(frame_bytes.clone()).await {
                 // The request never reached PHP: try another worker.
-                Attempt::NotDelivered(error) => {
-                    if attempt == MAX_ATTEMPTS {
-                        return Err(PoolError::Io(error));
-                    }
-                    attempt += 1;
+                flight.open = false;
+                worker.write_failed(self, request.id, &error);
+                if attempt == MAX_ATTEMPTS {
+                    return Err(PoolError::Io(error));
                 }
+                attempt += 1;
+                continue;
             }
+            return match tokio::time::timeout(self.options.request_timeout, answer).await {
+                Ok(answer) => {
+                    flight.open = false;
+                    answer.unwrap_or(Err(PoolError::WorkerExited))
+                }
+                // `flight`, dropped open, cancels the request.
+                Err(_) => Err(PoolError::Timeout),
+            };
         }
     }
 
-    /// Stops accepting requests and stops every idle worker, all at once,
-    /// each with the stop frame and `timeout` to exit before it is killed.
-    /// Requests still running finish first; their workers are stopped when
-    /// they return.
+    /// Stops accepting requests and sends every worker the stop frame, all
+    /// at once, each with `timeout` to finish its requests in flight and
+    /// exit before it is killed. Returns once they are gone.
     pub async fn shutdown(&self, timeout: Duration) {
-        self.available.close();
-        let workers = std::mem::take(&mut *self.lock_idle());
+        self.closed.store(true, Ordering::Release);
+        self.freed.notify_waiters();
+        let workers = std::mem::take(&mut *self.lock_workers());
         let mut stops = JoinSet::new();
         for worker in workers {
-            stops.spawn(worker.stop(timeout));
+            if !worker.stopping.swap(true, Ordering::AcqRel) {
+                worker.lock_slots().closing.get_or_insert(Closing::Stopping);
+                stops.spawn(worker.stop(timeout));
+            }
         }
         while stops.join_next().await.is_some() {}
     }
@@ -796,12 +1172,13 @@ impl Pool {
         self.lock_staff().admitted()
     }
 
-    /// Process ids of the idle, live workers, for diagnostics and tests.
+    /// Process ids of the live workers that take requests and have none in
+    /// flight, for diagnostics and tests.
     #[must_use]
     pub fn idle_pids(&self) -> Vec<u32> {
-        self.lock_idle()
+        self.lock_workers()
             .iter()
-            .filter(|worker| !worker.is_dead())
+            .filter(|worker| !worker.is_dead() && worker.is_idle())
             .map(|worker| worker.pid)
             .collect()
     }
@@ -811,85 +1188,97 @@ impl Pool {
         *self.restarts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes an idle worker whose process is still running.
+    /// A slot for request `id` on the least loaded worker below the
+    /// concurrency limit, and where its answer will arrive.
     ///
     /// Waits at most the request timeout. When no worker is left and
     /// replacements fail to boot, it gives up at once: waiting would only
     /// hold the client until the timeout.
-    async fn take_live(&self) -> Result<Worker, PoolError> {
+    async fn take_slot(
+        &self,
+        id: u64,
+    ) -> Result<(Arc<Worker>, oneshot::Receiver<Answer>), PoolError> {
         let deadline = Instant::now() + self.options.request_timeout;
         loop {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(PoolError::Closed);
+            }
             if self.admitted() == 0 && self.boot_failing.load(Ordering::Acquire) {
                 return Err(PoolError::NoWorker);
             }
-            let wait = deadline
-                .saturating_duration_since(Instant::now())
-                .min(BOOT_CHECK);
-            let permit = match tokio::time::timeout(wait, self.available.acquire()).await {
-                Ok(permit) => permit.map_err(|_| PoolError::Closed)?,
-                Err(_) if Instant::now() >= deadline => return Err(PoolError::NoWorker),
-                Err(_) => continue,
-            };
-            permit.forget();
-            // The entry may have been removed by a watcher after the permit
-            // was granted; the permit is then spent and we wait again.
-            let Some(worker) = self.lock_idle().pop() else {
-                continue;
-            };
-            if !worker.is_dead() {
-                return Ok(worker);
+            // Listening before looking: a slot freed in between is not
+            // missed.
+            let mut freed = pin!(self.freed.notified());
+            freed.as_mut().enable();
+            if let Some(claimed) = self.claim(id) {
+                return Ok(claimed);
             }
-            // Dead: its watcher is already starting a replacement.
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(PoolError::NoWorker);
+            }
+            let _ = tokio::time::timeout(left.min(BOOT_CHECK), freed).await;
         }
     }
 
-    /// Parks `worker` in the idle list, or stops it: when the pool shuts
-    /// down, or when a worker of a later generation is ready (its watcher
-    /// then starts a fresh one). The first worker of a generation to be
-    /// parked shows that the code it loaded boots: the idle workers of
-    /// earlier ones are stopped then.
-    fn put_idle(&self, worker: Worker) {
-        if self.available.is_closed() {
-            // Shutting down: stop the worker instead of parking it.
+    /// Claims a slot on the least loaded worker that has one.
+    fn claim(&self, id: u64) -> Option<(Arc<Worker>, oneshot::Receiver<Answer>)> {
+        let limit = self.options.concurrency.get();
+        let workers = self.lock_workers();
+        let mut candidates: Vec<(usize, &Arc<Worker>)> = workers
+            .iter()
+            .filter_map(|worker| worker.load(limit).map(|load| (load, worker)))
+            .collect();
+        candidates.sort_by_key(|(load, _)| *load);
+        // A worker found with a slot can lose it before the claim: the
+        // next one is tried then.
+        candidates.into_iter().find_map(|(_, worker)| {
+            worker
+                .claim(id, limit)
+                .map(|answer| (Arc::clone(worker), answer))
+        })
+    }
+
+    /// Lists a worker that just booted, or stops it: when the pool shuts
+    /// down, or when a worker of a later generation is ready. The first
+    /// worker of a generation to join shows that the code it loaded boots:
+    /// the workers of earlier ones are retired then.
+    fn join(&self, worker: Arc<Worker>) {
+        if self.closed.load(Ordering::Acquire) {
+            // Shutting down: stop the worker instead of listing it.
+            worker.stopping.store(true, Ordering::Release);
             tokio::spawn(worker.stop(DEFAULT_STOP_TIMEOUT));
             return;
         }
-        let mut idle = self.lock_idle();
+        let mut workers = self.lock_workers();
         let serving = self.serving.fetch_max(worker.generation, Ordering::AcqRel);
         if worker.generation < serving {
-            drop(idle);
-            self.retire_for_reload(worker);
+            drop(workers);
+            self.retire(&worker, Closing::Reload);
             return;
         }
-        let stale = if worker.generation > serving {
-            let (stale, kept): (Vec<Worker>, Vec<Worker>) = std::mem::take(&mut *idle)
-                .into_iter()
-                .partition(|parked| parked.generation < worker.generation);
-            *idle = kept;
-            stale
+        let stale: Vec<Arc<Worker>> = if worker.generation > serving {
+            workers
+                .iter()
+                .filter(|listed| listed.generation < worker.generation)
+                .cloned()
+                .collect()
         } else {
             Vec::new()
         };
-        idle.push(worker);
-        drop(idle);
-        for _ in &stale {
-            // One permit per entry, as in forget_idle: a taker holding one
-            // finds the list short and waits again.
-            if let Ok(permit) = self.available.try_acquire() {
-                permit.forget();
-            }
-        }
-        self.available.add_permits(1);
+        workers.push(worker);
+        drop(workers);
+        self.freed.notify_waiters();
         for worker in stale {
-            self.retire_for_reload(worker);
+            self.retire(&worker, Closing::Reload);
         }
     }
 
-    /// Parks a worker that just booted, unless the pool has its workers
+    /// Lists a worker that just booted, unless the pool has its workers
     /// without it and none of them is to be stopped for a reload: a
     /// reload's worker and a replacement booted for one place. Then it is
     /// stopped, and its watcher does not replace it.
-    fn settle(&self, worker: Worker) {
+    fn settle(&self, worker: Arc<Worker>) {
         let serving = self.serving.load(Ordering::Acquire).max(worker.generation);
         let mut staff = self.lock_staff();
         // Counted out here, under the lock, so of two workers booted for
@@ -904,23 +1293,24 @@ impl Pool {
                 worker = worker.pid,
                 "worker not needed: the pool has its workers"
             );
+            worker.stopping.store(true, Ordering::Release);
             tokio::spawn(worker.stop(DEFAULT_STOP_TIMEOUT));
             return;
         }
         drop(staff);
-        self.put_idle(worker);
+        self.join(worker);
     }
 
     /// Has every worker replaced by a fresh one, which loads the
     /// application's PHP anew. One is started beside the others first; once
-    /// it is ready, the others are stopped with the stop frame and replaced
-    /// by their watchers: the idle ones at once, a busy one once it has
-    /// answered its request, one still booting once it is ready. If it does
-    /// not boot, the others are kept, and it is logged. A replacement
-    /// waiting to retry after a failed boot retries at once. Nothing
-    /// happens once shutdown started.
+    /// it is ready, the others are retired: they take no new request, and
+    /// each is stopped with the stop frame once it has none in flight, and
+    /// replaced by its watcher. One still booting is retired once it is
+    /// ready. If the new one does not boot, the others are kept, and it is
+    /// logged. A replacement waiting to retry after a failed boot retries
+    /// at once. Nothing happens once shutdown started.
     pub fn reload(self: &Arc<Self>) {
-        if self.available.is_closed() {
+        if self.closed.load(Ordering::Acquire) {
             return;
         }
         self.generation.fetch_add(1, Ordering::AcqRel);
@@ -959,32 +1349,66 @@ impl Pool {
             return false;
         }
         staff.leave(generation);
-        !self.available.is_closed()
+        !self.closed.load(Ordering::Acquire)
     }
 
     /// Whether a replacement is still wanted: the pool is open and has
     /// fewer ready workers than its size. A reload's worker that became
     /// ready may have taken the place.
     fn still_short(&self) -> bool {
-        !self.available.is_closed() && self.lock_staff().admitted() < self.options.size.get()
+        !self.closed.load(Ordering::Acquire)
+            && self.lock_staff().admitted() < self.options.size.get()
     }
 
-    fn retire_for_reload(&self, worker: Worker) {
-        info!(worker = worker.pid, "worker stopped for the reload");
+    /// Has `worker` take no new request, for `why`; it is stopped once it
+    /// has none in flight.
+    fn retire(&self, worker: &Arc<Worker>, why: Closing) {
+        let idle = {
+            let mut slots = worker.lock_slots();
+            if slots.closing.is_some() {
+                return;
+            }
+            slots.closing = Some(why);
+            slots.in_flight.is_empty()
+        };
+        if idle {
+            self.stop_retired(worker);
+        }
+    }
+
+    /// Stops a retired worker that has no request in flight left: it
+    /// leaves the list, and its watcher starts the replacement.
+    fn stop_retired(&self, worker: &Arc<Worker>) {
+        if worker.stopping.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let why = worker.lock_slots().closing;
         {
             let mut stats = self.restarts.lock().unwrap_or_else(PoisonError::into_inner);
-            stats.reload_retirements += 1;
+            match why {
+                Some(Closing::Reload) => {
+                    stats.reload_retirements += 1;
+                    info!(worker = worker.pid, "worker stopped for the reload");
+                }
+                Some(Closing::Memory) => {
+                    stats.memory_retirements += 1;
+                    info!(worker = worker.pid, "worker stopped for its memory");
+                }
+                _ => {}
+            }
         }
-        tokio::spawn(worker.stop(DEFAULT_STOP_TIMEOUT));
+        self.forget(worker.pid);
+        tokio::spawn(Arc::clone(worker).stop(DEFAULT_STOP_TIMEOUT));
     }
 
-    /// Returns a worker that just answered to the idle list, unless it is
-    /// above the memory limit: then it is stopped, and its watcher starts a
-    /// replacement.
-    fn return_or_retire(&self, worker: Worker) {
+    /// Retires a worker that just answered if it is above the memory
+    /// limit: it answers the requests in flight on it, then is stopped and
+    /// replaced.
+    fn check_memory(&self, worker: &Arc<Worker>) {
         if let Some(limit) = self.options.max_rss
             && let Some(rss) = rss_bytes(worker.pid)
             && rss > limit
+            && worker.lock_slots().closing.is_none()
         {
             warn!(
                 worker = worker.pid,
@@ -992,27 +1416,16 @@ impl Pool {
                 limit_mib = limit / (1024 * 1024),
                 "worker above the memory limit; replacing it"
             );
-            {
-                let mut stats = self.restarts.lock().unwrap_or_else(PoisonError::into_inner);
-                stats.memory_retirements += 1;
-            }
-            tokio::spawn(worker.stop(DEFAULT_STOP_TIMEOUT));
-            return;
+            self.retire(worker, Closing::Memory);
         }
-        self.put_idle(worker);
     }
 
-    /// Removes a dead worker from the idle list, so its socket is closed now
-    /// rather than whenever a request would reach it.
-    fn forget_idle(&self, pid: u32) {
-        let mut idle = self.lock_idle();
-        if let Some(position) = idle.iter().position(|worker| worker.pid == pid) {
-            idle.swap_remove(position);
-            // Keep one permit per entry. If every permit is already taken,
-            // one taker finds the list short and waits again instead.
-            if let Ok(permit) = self.available.try_acquire() {
-                permit.forget();
-            }
+    /// Removes worker `pid` from the list, so its socket is closed now
+    /// rather than whenever the last request on it is done.
+    fn forget(&self, pid: u32) {
+        let mut workers = self.lock_workers();
+        if let Some(position) = workers.iter().position(|worker| worker.pid == pid) {
+            workers.swap_remove(position);
         }
     }
 
@@ -1029,7 +1442,7 @@ impl Pool {
             let mut backoff = RESPAWN_BACKOFF;
             loop {
                 if !self.still_short() {
-                    if !self.available.is_closed() {
+                    if !self.closed.load(Ordering::Acquire) {
                         info!(
                             worker = pid,
                             "worker not replaced: the pool has its workers"
@@ -1039,7 +1452,7 @@ impl Pool {
                 }
                 // Listening from before the attempt: a reload during it may
                 // have come after the worker loaded the code.
-                let mut reloaded = std::pin::pin!(self.reloaded.notified());
+                let mut reloaded = pin!(self.reloaded.notified());
                 reloaded.as_mut().enable();
                 match Worker::spawn(&self).await {
                     Ok(worker) => {
@@ -1139,80 +1552,12 @@ impl Pool {
         self.outage.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn lock_idle(&self) -> MutexGuard<'_, Vec<Worker>> {
-        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock_workers(&self) -> MutexGuard<'_, Vec<Arc<Worker>>> {
+        self.workers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn lock_staff(&self) -> MutexGuard<'_, Staff> {
         self.staff.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// Outcome of one request on one worker.
-enum Attempt {
-    /// The request never reached PHP.
-    NotDelivered(io::Error),
-    Done(Result<Response, PoolError>),
-}
-
-/// Sends `frame_bytes` to `worker` and waits for its answer, then returns
-/// the worker to the pool, or drops it (it is killed and replaced) if it
-/// failed. Owns everything it uses, so it can finish in the background.
-async fn exchange(pool: Arc<Pool>, mut worker: Worker, frame_bytes: Bytes, id: u64) -> Attempt {
-    if let Err(error) = worker.send(&frame_bytes).await {
-        return Attempt::NotDelivered(error);
-    }
-    match tokio::time::timeout(pool.options.request_timeout, worker.receive(id)).await {
-        Ok(Ok(response)) => {
-            pool.return_or_retire(worker);
-            Attempt::Done(Ok(response))
-        }
-        Ok(Err(error)) if left_request_unread(&error) => Attempt::NotDelivered(io::Error::new(
-            io::ErrorKind::BrokenPipe,
-            format!("worker ended before reading the request: {error}"),
-        )),
-        Ok(Err(error)) => Attempt::Done(Err(error)),
-        Err(_) => Attempt::Done(Err(PoolError::Timeout)),
-    }
-}
-
-/// Awaits `future` like a plain `.await`, but if dropped before the future
-/// finished (the caller was cancelled), spawns the rest so it completes.
-/// Unlike a spawn per request, the task is only created on cancellation.
-struct CompleteOnDrop<F: Future<Output: Send> + Send + 'static> {
-    future: Option<Pin<Box<F>>>,
-}
-
-impl<F: Future<Output: Send> + Send + 'static> CompleteOnDrop<F> {
-    fn new(future: F) -> Self {
-        Self {
-            future: Some(Box::pin(future)),
-        }
-    }
-}
-
-impl<F: Future<Output: Send> + Send + 'static> Future for CompleteOnDrop<F> {
-    type Output = F::Output;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
-        let Some(future) = self.future.as_mut() else {
-            panic!("CompleteOnDrop polled after it completed");
-        };
-        let output = ready!(future.as_mut().poll(cx));
-        self.future = None;
-        Poll::Ready(output)
-    }
-}
-
-impl<F: Future<Output: Send> + Send + 'static> Drop for CompleteOnDrop<F> {
-    fn drop(&mut self) {
-        if let Some(future) = self.future.take() {
-            // Outside a runtime there is nothing to finish it on; dropping
-            // it drops the worker, whose process kill_on_drop then ends.
-            if let Ok(runtime) = Handle::try_current() {
-                runtime.spawn(future);
-            }
-        }
     }
 }
 
@@ -1244,22 +1589,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_reset_means_the_request_was_left_unread() {
-        assert!(left_request_unread(&PoolError::Io(io::Error::from(
-            io::ErrorKind::ConnectionReset
-        ))));
-        for error in [
-            PoolError::WorkerExited,
-            PoolError::Timeout,
-            PoolError::UnexpectedReady,
-            PoolError::Io(io::Error::from(io::ErrorKind::BrokenPipe)),
-            PoolError::Io(io::Error::from(io::ErrorKind::UnexpectedEof)),
-        ] {
-            assert!(!left_request_unread(&error), "{error}");
-        }
-    }
-
-    #[test]
     fn errors_name_their_cause() {
         assert_eq!(
             PoolError::Boot(BootError::NotReady(Duration::from_millis(300))).to_string(),
@@ -1286,10 +1615,6 @@ mod tests {
             "PHP worker did not boot: it runs without the ocean extension, which the runtime needs at version 0.2.0"
         );
         assert_eq!(
-            PoolError::UnexpectedCancelled(7).to_string(),
-            "worker cancelled request 7, which was not cancelled"
-        );
-        assert_eq!(
             PoolError::Boot(BootError::OtherBuild {
                 expected: Bytes::from_static(b"b2"),
                 found: Bytes::from_static(b"b1"),
@@ -1299,12 +1624,20 @@ mod tests {
         );
         assert_eq!(PoolError::NoWorker.to_string(), "no PHP worker is ready");
         assert_eq!(
-            PoolError::OtherRequest {
-                expected: 7,
-                found: 8
-            }
-            .to_string(),
-            "worker answered request 8 instead of 7"
+            PoolError::Protocol(ProtocolError::UnknownResponse(8)).to_string(),
+            "worker broke the protocol: it answered request 8, which is not in flight on it"
+        );
+        assert_eq!(
+            PoolError::Protocol(ProtocolError::UnexpectedCancelled(7)).to_string(),
+            "worker broke the protocol: it cancelled request 7, which was not cancelled"
+        );
+        assert_eq!(
+            PoolError::Protocol(ProtocolError::UnexpectedReady).to_string(),
+            "worker broke the protocol: it sent a ready frame instead of an answer"
+        );
+        assert_eq!(
+            PoolError::CancelNotAnswered.to_string(),
+            "worker was killed: it did not answer a cancel within the grace period"
         );
     }
 }

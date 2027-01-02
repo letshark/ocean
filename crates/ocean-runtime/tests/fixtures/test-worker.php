@@ -11,6 +11,10 @@ declare(strict_types=1);
 //   other-extension
 //                 announces the ocean extension "0.0.0-other"
 //   wrong-id      answers with the request id plus one
+//   cancelled-unasked
+//                 answers each request with cancelled, though it was not
+//                 cancelled
+//   ready-again   answers each request with a second ready frame
 //   never-ready   never sends its ready frame
 //   exit-at-boot  exits with 3 before its ready frame
 //   slow-boot     like normal, but waits 300 ms before its ready frame
@@ -18,14 +22,20 @@ declare(strict_types=1);
 //                 waits 200 ms, then exits with 3 before its ready frame
 //                 while the file the second argument names exists, like
 //                 normal otherwise
+//   deaf-if       while the file the second argument names exists, shuts
+//                 down the reading side of its socket before its ready
+//                 frame, then waits: every write to it fails. Like normal
+//                 otherwise
 // It announces the build in $build, which the artifact's worker script sets,
 // or "test" when it runs on its own (tests/pool.rs), and the ocean extension
-// that is loaded. A cancel frame is ignored, as Ocean\Worker\Loop does.
+// that is loaded. It serves one request at a time and ignores cancel
+// frames, as a worker busy in PHP that never waits would.
 // Routes: /hello, /echo (method header, body unchanged), /pid, /crash (the
 // worker kills itself after reading the request), /sleep?ms=N, /grow?mb=N
 // (keeps N MiB allocated, to cross a memory limit), /raw?status=N (answers
 // with that status and a header PHP must not set: transfer-encoding),
-// /quit (answers, then the worker exits with 0 on its own). A request whose
+// /quit (answers, then the worker exits with 0 on its own), /hang-up (shuts
+// down the writing side of its socket and waits, unanswered). A request whose
 // route has parameters is answered with the route id in x-route and the
 // parameters as a JSON list, typed as they arrived.
 
@@ -53,6 +63,18 @@ if ($mode === 'never-ready') {
 if ($mode === 'slow-boot') {
     usleep(300_000);
 }
+if ($mode === 'deaf-if' && file_exists($argv[2] ?? '')) {
+    // PHP has no shutdown(2) for its standard streams: Perl shuts the
+    // socket down, then runs this script again as a deaf worker.
+    pcntl_exec('/usr/bin/perl', [
+        '-e',
+        'shutdown(STDIN, 0) or die "shutdown: $!\n"; exec @ARGV or die "exec: $!\n"',
+        \PHP_BINARY,
+        __FILE__,
+        'deaf',
+    ]);
+    exit(1);
+}
 
 $input = new FrameStream(\STDIN);
 $output = new FrameStream(\STDOUT);
@@ -70,6 +92,10 @@ $ready = match ($mode) {
     default => Codec::readyFrame($build ?? 'test', $extension),
 };
 $output->write($ready)->match(ok: static fn (): null => null, err: $fail);
+if ($mode === 'deaf') {
+    sleep(600);
+    exit(0);
+}
 $answerTo = static fn (RequestFrame $request): int => $mode === 'wrong-id' ? $request->id + 1 : $request->id;
 
 while (true) {
@@ -91,8 +117,18 @@ while (true) {
         }
         exit(0);
     }
+    if ($message->target === '/hang-up') {
+        // The runtime then reads the end of the output of a worker still
+        // running. Should the shutdown fail, the request hangs instead.
+        pcntl_exec('/usr/bin/perl', ['-e', 'shutdown(STDOUT, 1); sleep 600']);
+        exit(1);
+    }
 
-    $frame = Codec::encodeResponse($answerTo($message), respond($message))->match(ok: static fn (string $frame): string => $frame, err: $fail);
+    $frame = match ($mode) {
+        'cancelled-unasked' => Codec::cancelledFrame($message->id),
+        'ready-again' => $ready,
+        default => Codec::encodeResponse($answerTo($message), respond($message))->match(ok: static fn (string $frame): string => $frame, err: $fail),
+    };
     $output->write($frame)->match(ok: static fn (): null => null, err: $fail);
     if ($message->target === '/quit') {
         exit(0);

@@ -1,7 +1,10 @@
-//! The worker pool with real PHP workers (`tests/fixtures/test-worker.php`):
-//! requests, crashes, timeouts, boot failures, cancellation and shutdown.
-//! Needs `php` on the PATH and the Composer autoloader at the repository
-//! root.
+//! The worker pool with real PHP workers: `tests/fixtures/test-worker.php`,
+//! which serves one request at a time and ignores cancels, and
+//! `tests/fixtures/async-worker.php`, on `Ocean\Worker\Loop`, which serves
+//! several at once. Requests, concurrency, crashes, timeouts and cancels,
+//! boot failures, protocol errors, reloads and shutdown. Needs `php` on the
+//! PATH with the `ocean` extension, and the Composer autoloader at the
+//! repository root.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -13,7 +16,10 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ocean_runtime::ipc::frame::{FrameError, Request, Response};
-use ocean_runtime::ipc::pool::{BootError, Pool, PoolError, PoolOptions, WorkerCommand};
+use ocean_runtime::ipc::pool::{
+    BootError, Pool, PoolError, PoolOptions, ProtocolError, WorkerCommand,
+};
+use tokio::task::JoinSet;
 
 /// Longest wait for any single step; a hang fails the test instead.
 const STEP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -29,6 +35,15 @@ fn worker(mode: &str) -> WorkerCommand {
     WorkerCommand {
         program: "php".into(),
         args: vec![script.into(), mode.into()],
+    }
+}
+
+/// A worker that serves several requests at once.
+fn async_worker() -> WorkerCommand {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/async-worker.php");
+    WorkerCommand {
+        program: "php".into(),
+        args: vec![script.into()],
     }
 }
 
@@ -127,6 +142,17 @@ fn alive(pid: u32) -> bool {
     signal(pid, "0")
 }
 
+/// Whether the process has ended: it is gone, or a zombie whose files the
+/// kernel has already closed.
+fn ended(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat
+            .rsplit_once(')')
+            .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+        Err(_) => true,
+    }
+}
+
 /// Polls `condition` every 5 ms for up to 5 s.
 async fn eventually(mut condition: impl FnMut() -> bool) -> bool {
     for _ in 0..1000 {
@@ -186,9 +212,16 @@ async fn an_idle_worker_killed_is_replaced_without_failing_requests() {
     let pool = start("normal", options(2)).await;
     let before = pool.idle_pids();
     assert!(signal(before[0], "KILL"));
+    // A worker still dying could read a request and take it down with it:
+    // such a request is not retried. Once the process has ended, its input
+    // is closed and a write to it fails.
+    assert!(
+        eventually(|| ended(before[0])).await,
+        "the worker did not end"
+    );
 
-    // A dead worker is skipped, and a request it could not receive is
-    // retried on another.
+    // A dead worker is skipped, and a request whose frame could not be
+    // written to it is retried on another.
     for _ in 0..20 {
         assert_eq!(body_of(&pool, "/hello").await, "Hello, World!");
     }
@@ -211,6 +244,74 @@ async fn an_idle_worker_killed_is_replaced_without_failing_requests() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_worker_that_answers_then_exits_has_its_answer_delivered() {
+    let pool = start("normal", options(1)).await;
+    // Its exit can be seen before its answer is read: the answer still
+    // counts. A request sent before the exit is seen could reach the
+    // worker that quits, and be lost with it: each time, the next request
+    // waits for the replacement.
+    for restarts in 1..=10 {
+        assert_eq!(body_of(&pool, "/quit").await, "bye");
+        assert!(
+            eventually(|| pool.restart_stats().count == restarts && pool.idle_pids().len() == 1)
+                .await,
+            "{} restarts of {restarts}",
+            pool.restart_stats().count
+        );
+    }
+    within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_whose_frame_cannot_be_written_is_retried_and_the_worker_replaced() {
+    let flag = Flag::new();
+    flag.raise();
+    let mut command = worker("deaf-if");
+    command.args.push(flag.0.clone().into());
+    let pool = start_command(command, options(2)).await;
+    let deaf = pool.idle_pids();
+    flag.lower();
+
+    // Writing to either worker fails: the request never reached PHP, so it
+    // is tried again, and its third attempt goes to a replacement. Each
+    // deaf worker is killed and replaced.
+    assert_eq!(body_of(&pool, "/hello").await, "Hello, World!");
+    assert!(
+        eventually(|| {
+            let pids = pool.idle_pids();
+            pids.len() == 2 && !pids.iter().any(|pid| deaf.contains(pid))
+        })
+        .await,
+        "deaf {deaf:?}, idle {:?}",
+        pool.idle_pids()
+    );
+    for pid in &deaf {
+        assert!(eventually(|| !alive(*pid)).await, "worker {pid} still runs");
+    }
+    assert_eq!(pool.restart_stats().count, 2);
+    within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_that_closes_its_output_is_killed_and_replaced() {
+    let pool = start("normal", options(1)).await;
+    let before = pool.idle_pids()[0];
+
+    // It still runs, but can no longer answer.
+    assert!(
+        matches!(send(&pool, "/hang-up").await, Err(PoolError::WorkerExited)),
+        "the request fails as the worker is lost"
+    );
+    assert!(
+        eventually(|| !alive(before)).await,
+        "worker {before} still runs"
+    );
+    assert_eq!(body_of(&pool, "/hello").await, "Hello, World!");
+    assert_eq!(pool.restart_stats().count, 1);
+    within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_crash_during_a_request_fails_only_that_request() {
     let pool = start("normal", options(1)).await;
 
@@ -227,12 +328,16 @@ async fn a_crash_during_a_request_fails_only_that_request() {
     within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
 }
 
+/// A timed-out request is cancelled, not its worker killed (the plan's
+/// decision 2): the worker answers `cancelled`, which frees the slot, and
+/// keeps serving.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_slow_worker_times_out_and_is_replaced() {
+async fn a_timed_out_request_is_cancelled_and_its_worker_kept() {
     let mut options = options(1);
-    options.request_timeout = Duration::from_millis(200);
-    let pool = start("normal", options).await;
-    let old = pool.idle_pids()[0];
+    options.concurrency = NonZeroUsize::MIN;
+    options.request_timeout = Duration::from_millis(300);
+    let pool = start_command(async_worker(), options).await;
+    let pid = pool.idle_pids()[0];
 
     let started = Instant::now();
     assert!(matches!(
@@ -241,21 +346,63 @@ async fn a_slow_worker_times_out_and_is_replaced() {
     ));
     assert!(started.elapsed() < Duration::from_secs(1));
 
-    // The slow worker was killed; a fresh one answers.
-    assert_ne!(body_of(&pool, "/pid").await, old.to_string());
+    // With one slot, the next request waits for the cancelled one to free
+    // it: the worker answered the cancel at once.
+    let freed = Instant::now();
+    assert_eq!(body_of(&pool, "/pid").await, pid.to_string());
+    assert!(
+        freed.elapsed() < Duration::from_secs(1),
+        "the slot was freed after {:?}",
+        freed.elapsed()
+    );
+    assert_eq!(pool.restart_stats().count, 0);
+
+    within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
+}
+
+/// A worker that answers a cancel neither with the response nor with
+/// `cancelled` within the grace period is killed and replaced, and the
+/// other requests in flight on it fail.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_that_ignores_a_cancel_is_killed_after_the_grace_period() {
+    let mut options = options(1);
+    options.request_timeout = Duration::from_millis(1000);
+    options.cancel_grace = Duration::from_millis(200);
+    let pool = start("normal", options).await;
+    let old = pool.idle_pids()[0];
+
+    let slow = {
+        let pool = Arc::clone(&pool);
+        tokio::spawn(async move { send(&pool, "/sleep?ms=5000").await })
+    };
+    // Sent later than the grace period lasts, so it still waits when the
+    // worker is killed, 1.2 s in.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let queued = send(&pool, "/hello").await;
+
+    assert!(matches!(
+        within("the slow request", slow).await.expect("joined"),
+        Err(PoolError::Timeout)
+    ));
+    assert!(
+        matches!(queued, Err(PoolError::CancelNotAnswered)),
+        "{queued:?}"
+    );
     assert!(eventually(|| !alive(old)).await, "worker {old} still alive");
+    assert_ne!(body_of(&pool, "/pid").await, old.to_string());
     assert_eq!(pool.restart_stats().count, 1);
 
     within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
 }
 
-/// A worker is taken from the pool and sent a request, then dies before
-/// reading it. Stopping the worker first makes that order certain. Linux
-/// only: it reads the process state from /proc, and only Linux reports the
-/// unread request as a reset.
+/// A worker is sent a request, then dies before reading it. Stopping the
+/// worker first makes that order certain. The request is not retried: with
+/// several requests on one socket, nothing tells which of them the worker
+/// read, so any request whose frame was written may have had effects
+/// (ADR-0015 point 7). Linux only: it reads the process state from /proc.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_request_left_unread_by_a_dying_worker_is_retried() {
+async fn a_request_written_to_a_worker_that_dies_is_not_retried() {
     fn state(pid: u32) -> Option<char> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         // "pid (command) state ...": the command may contain spaces.
@@ -268,38 +415,189 @@ async fn a_request_left_unread_by_a_dying_worker_is_retried() {
     assert!(eventually(|| state(pid) == Some('T')).await);
 
     let sender = Arc::clone(&pool);
-    let reply = tokio::spawn(async move { body_of(&sender, "/hello").await });
-    // The worker was taken; give the request time to land in its socket.
+    let reply = tokio::spawn(async move { send(&sender, "/hello").await });
+    // The request took the worker's slot; give it time to land in its
+    // socket.
     assert!(eventually(|| pool.idle_pids().is_empty()).await);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(signal(pid, "KILL"));
 
-    assert_eq!(
-        within("the retried request", reply)
-            .await
-            .expect("no panic"),
-        "Hello, World!"
-    );
+    let reply = within("the request", reply).await.expect("no panic");
+    assert!(matches!(reply, Err(PoolError::WorkerExited)), "{reply:?}");
+    assert_eq!(body_of(&pool, "/hello").await, "Hello, World!");
     assert_eq!(pool.restart_stats().count, 1);
 
     within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
 }
 
+/// A caller that goes away (a client that disconnected) cancels its
+/// request: the worker answers `cancelled` and keeps serving.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cancelled_request_still_returns_its_worker() {
-    let pool = start("normal", options(1)).await;
+async fn a_caller_that_goes_away_cancels_its_request() {
+    let mut options = options(1);
+    options.concurrency = NonZeroUsize::MIN;
+    let pool = start_command(async_worker(), options).await;
     let pid = pool.idle_pids()[0];
 
-    // The caller gives up after 50 ms; the exchange finishes anyway.
-    let cancelled =
-        tokio::time::timeout(Duration::from_millis(50), send(&pool, "/sleep?ms=300")).await;
-    assert!(cancelled.is_err(), "the request should still be running");
+    let gone = tokio::time::timeout(Duration::from_millis(50), send(&pool, "/sleep?ms=5000")).await;
+    assert!(gone.is_err(), "the request should still be running");
 
-    // The same worker serves the next request, once the first one is done.
+    // With one slot, the next request waits for the cancelled one.
+    let freed = Instant::now();
     assert_eq!(body_of(&pool, "/pid").await, pid.to_string());
+    assert!(
+        freed.elapsed() < Duration::from_secs(1),
+        "the slot was freed after {:?}",
+        freed.elapsed()
+    );
     assert_eq!(pool.restart_stats().count, 0);
 
     within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
+}
+
+/// A worker that ignores a cancel but answers within the grace period
+/// frees the slot with the response, and is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_response_after_a_cancel_frees_the_slot() {
+    let pool = start("normal", options(1)).await;
+    let pid = pool.idle_pids()[0];
+
+    let gone = tokio::time::timeout(Duration::from_millis(50), send(&pool, "/sleep?ms=300")).await;
+    assert!(gone.is_err(), "the request should still be running");
+
+    // The same worker serves the next request, once the first one is done.
+    assert_eq!(body_of(&pool, "/pid").await, pid.to_string());
+    assert!(
+        eventually(|| pool.idle_pids() == [pid]).await,
+        "the worker keeps a slot: idle {:?}",
+        pool.idle_pids()
+    );
+    assert_eq!(pool.restart_stats().count, 0);
+
+    within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
+}
+
+/// One worker on the extension's timer serves 100 requests at once, in
+/// about the time of one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hundred_requests_on_one_worker_take_about_one_requests_time() {
+    let pool = start_command(async_worker(), options(1)).await;
+    let pid = pool.idle_pids()[0].to_string();
+
+    let started = Instant::now();
+    let mut requests = JoinSet::new();
+    for _ in 0..100 {
+        let pool = Arc::clone(&pool);
+        requests.spawn(async move { body_of(&pool, "/sleep?ms=300").await });
+    }
+    let mut answered = 0;
+    while let Some(body) = requests.join_next().await {
+        assert_eq!(body.expect("joined"), pid);
+        answered += 1;
+    }
+    assert_eq!(answered, 100);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "100 requests of 300 ms took {:?}; one after another, 30 s",
+        started.elapsed()
+    );
+
+    within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
+}
+
+/// A worker takes no more requests than its concurrency: the one over it
+/// waits for a slot.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_takes_no_more_requests_than_its_concurrency() {
+    let mut options = options(1);
+    options.concurrency = NonZeroUsize::new(2).expect("two");
+    let pool = start_command(async_worker(), options).await;
+
+    let started = Instant::now();
+    let (a, b, c) = tokio::join!(
+        body_of(&pool, "/sleep?ms=400"),
+        body_of(&pool, "/sleep?ms=400"),
+        body_of(&pool, "/sleep?ms=400")
+    );
+    assert!(a == b && b == c, "one worker answered: {a}, {b}, {c}");
+    let took = started.elapsed();
+    assert!(
+        (Duration::from_millis(780)..Duration::from_millis(1200)).contains(&took),
+        "three 400 ms requests with two slots took {took:?}"
+    );
+
+    within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
+}
+
+/// Each request goes to the worker with the fewest in flight.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_request_goes_to_the_least_loaded_worker() {
+    let pool = start_command(async_worker(), options(2)).await;
+
+    let mut requests = JoinSet::new();
+    for _ in 0..6 {
+        let pool = Arc::clone(&pool);
+        requests.spawn(async move { body_of(&pool, "/sleep?ms=300").await });
+    }
+    let mut by_worker = std::collections::HashMap::<String, usize>::new();
+    while let Some(body) = requests.join_next().await {
+        *by_worker.entry(body.expect("joined")).or_default() += 1;
+    }
+    let mut counts: Vec<usize> = by_worker.into_values().collect();
+    counts.sort_unstable();
+    assert_eq!(counts, [3, 3]);
+
+    within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
+}
+
+/// A worker that dies fails every request in flight on it; its
+/// replacement serves the next.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_that_dies_fails_every_request_in_flight_on_it() {
+    let pool = start_command(async_worker(), options(1)).await;
+
+    let mut requests = JoinSet::new();
+    for _ in 0..2 {
+        let pool = Arc::clone(&pool);
+        requests.spawn(async move { send(&pool, "/sleep?ms=3000").await });
+    }
+    assert!(eventually(|| pool.idle_pids().is_empty()).await);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let crashed = send(&pool, "/crash").await;
+    assert!(
+        matches!(crashed, Err(PoolError::WorkerExited)),
+        "{crashed:?}"
+    );
+    while let Some(reply) = requests.join_next().await {
+        let reply = reply.expect("joined");
+        assert!(matches!(reply, Err(PoolError::WorkerExited)), "{reply:?}");
+    }
+    assert!(body_of(&pool, "/pid").await.parse::<u32>().is_ok());
+    assert_eq!(pool.restart_stats().count, 1);
+
+    within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
+}
+
+/// A shutdown lets the requests in flight finish before the workers exit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_lets_the_requests_in_flight_finish() {
+    let pool = start_command(async_worker(), options(1)).await;
+    let pid = pool.idle_pids()[0];
+
+    let slow = {
+        let pool = Arc::clone(&pool);
+        tokio::spawn(async move { send(&pool, "/sleep?ms=300").await })
+    };
+    assert!(eventually(|| pool.idle_pids().is_empty()).await);
+    within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
+
+    let reply = within("the slow request", slow)
+        .await
+        .expect("joined")
+        .expect("answered");
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body, pid.to_string());
+    assert!(!alive(pid), "worker {pid} still running");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -447,36 +745,53 @@ async fn every_pid_answers_from_a_live_worker() {
     within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
 }
 
-/// A response to another request than the one sent is a protocol error:
-/// the request fails, as when the worker breaks, and the worker is
-/// replaced rather than trusted with the next request.
+/// An answer for a request that is not in flight, `cancelled` for one
+/// that was not cancelled, or a second ready frame is a protocol error: the
+/// request in flight fails, and the worker is replaced rather than trusted
+/// with the next request.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_worker_that_answers_another_request_is_replaced() {
-    let pool = start("wrong-id", options(1)).await;
-    let before = pool.idle_pids();
-    let sent = request("/hello", b"");
-    let error = within("the request", pool.handle(&sent))
-        .await
-        .expect_err("refused");
-    assert!(
-        matches!(error, PoolError::OtherRequest { expected, found } if expected == sent.id && found == sent.id + 1),
-        "{error:?}"
-    );
-    assert_eq!(
-        error.to_string(),
-        format!(
-            "worker answered request {} instead of {}",
-            sent.id + 1,
-            sent.id
-        )
-    );
-    within("the replacement", async {
-        while pool.idle_pids().is_empty() || pool.idle_pids() == before {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
-    within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
+async fn a_worker_that_breaks_the_protocol_is_replaced() {
+    for mode in ["wrong-id", "cancelled-unasked", "ready-again"] {
+        let pool = start(mode, options(1)).await;
+        let before = pool.idle_pids();
+        let sent = request("/hello", b"");
+        let error = within("the request", pool.handle(&sent))
+            .await
+            .expect_err("refused");
+        let (expected, message) = match mode {
+            "wrong-id" => (
+                ProtocolError::UnknownResponse(sent.id + 1),
+                format!(
+                    "worker broke the protocol: it answered request {}, which is not in flight on it",
+                    sent.id + 1
+                ),
+            ),
+            "cancelled-unasked" => (
+                ProtocolError::UnexpectedCancelled(sent.id),
+                format!(
+                    "worker broke the protocol: it cancelled request {}, which was not cancelled",
+                    sent.id
+                ),
+            ),
+            _ => (
+                ProtocolError::UnexpectedReady,
+                "worker broke the protocol: it sent a ready frame instead of an answer".to_owned(),
+            ),
+        };
+        assert!(
+            matches!(&error, PoolError::Protocol(found) if *found == expected),
+            "{mode}: {error:?}"
+        );
+        assert_eq!(error.to_string(), message, "{mode}");
+        within("the replacement", async {
+            while pool.idle_pids().is_empty() || pool.idle_pids() == before {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert_eq!(pool.restart_stats().count, 1, "{mode}");
+        within("the shutdown", pool.shutdown(Duration::from_secs(2))).await;
+    }
 }
 
 /// A reload replaces every worker with a fresh one once the first fresh one

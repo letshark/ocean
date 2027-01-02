@@ -173,6 +173,7 @@ async fn start_pool(artifact: &Artifact, workers: &WorkerConfig) -> Option<Arc<P
         ],
     };
     let options = PoolOptions {
+        concurrency: workers.concurrency,
         request_timeout: workers.request_timeout,
         max_rss: workers.max_rss,
         ..PoolOptions::new(
@@ -185,6 +186,7 @@ async fn start_pool(artifact: &Artifact, workers: &WorkerConfig) -> Option<Arc<P
         Ok(pool) => {
             info!(
                 workers = workers.count.get(),
+                concurrency = workers.concurrency.get(),
                 artifact = %artifact.dir().display(),
                 build = %artifact.manifest().build,
                 %script,
